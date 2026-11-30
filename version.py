@@ -4,7 +4,11 @@
 - y（patch）：每修改一个功能 / 修复一个 bug，y +1；
 - x（minor）：每增加一个新功能，x +1（y 归零）。
 
-当前版本：2.4.0
+当前版本：2.4.1
+  - 2.4.1 本次迭代修改（y +1）：
+      · A/B/C 每条消息落定后显示日期时间戳（🕐 YYYY-MM-DD HH:MM:SS）；
+      · 角色文字采用不同亮色（A 蓝 / B 绿 / C 金，时间戳用同系亮色）；
+      · 大模型流式输出过程中滚动条自动定位到底部（新内容实时可见）。
   - 2.4.0 本次迭代新增（x +1）：
       · 主题对话界面改为黑色背景 + 亮色文字，支持 Markdown 渲染；
       · C 角色输出区改为深色暖色背景 + 浅色文字，支持 Markdown 渲染；
@@ -14,7 +18,7 @@
 """
 
 APP_NAME = "大模型对话博弈系统 v2"
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 

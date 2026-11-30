@@ -894,35 +894,50 @@ class MainWindow(QMainWindow):
         self._stream_txt.pop(speaker, None)
         self._render_transcript()
 
-    def _fmt_message(self, speaker: str, turn: int, text: str) -> str:
-        """A/B 消息 → Markdown 片段（彩色角色名 + 第 N 轮 + 正文）。"""
+    @staticmethod
+    def _now() -> str:
+        """当前日期时间（消息落定时间戳）。"""
+        from datetime import datetime
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _fmt_message(self, speaker: str, turn: int, text: str, ts: str | None = None) -> str:
+        """A/B 消息 → Markdown 片段（彩色角色名 + 第 N 轮 + 日期时间 + 正文）。
+
+        头部用角色专属亮色（A 蓝 / B 绿），时间戳用不同亮色突出；
+        正文不包裹 span，保证 Markdown 结构完整解析。
+        """
         mode = self._current_mode
         if speaker == Speaker.A.value:
-            name, color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff"
+            name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff", "#7db3ff"
         elif speaker == Speaker.B.value:
-            name, color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a"
+            name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a", "#8ce3a8"
         else:
-            name, color = SpeakerRole.label(Speaker.C, mode) + " C", "#e0a84c"
+            name, color, ts_color = SpeakerRole.label(Speaker.C, mode) + " C", "#e0a84c", "#e8c078"
+        ts = ts or self._now()
         body = (text or "").strip() or "（空）"
         return (
             f'<span style="color:{color}; font-weight:700;">{name}</span>'
+            f'<span style="color:{ts_color}; font-size:11px;">　🕐 {ts}</span>'
             f'<span style="color:#6b7686;">　第 {turn} 轮</span>\n\n{body}'
         )
 
     def _fmt_system(self, text: str) -> str:
-        return f'<span style="color:#8b95a3; font-size:12px;">〔系统〕{self._esc(text)}</span>'
+        return (f'<span style="color:#8b95a3; font-size:12px;">〔系统 {self._now()}〕'
+                f'{self._esc(text)}</span>')
 
-    def _apply_full_render(self, widget: QTextBrowser, markdown: str) -> None:
-        """全量 setMarkdown 重渲染 + 滚动位置保持。
+    def _apply_full_render(self, widget: QTextBrowser, markdown: str, streaming: bool = False) -> None:
+        """全量 setMarkdown 重渲染 + 滚动定位。
 
-        流式高频调用：每次重建 document，因此需保存/恢复滚动条比例
-        （绝对 value 在文本长度变化后失效，用比例换算）。
+        - 流式输出过程中（streaming=True）：滚动条**自动定位到底部**，
+          保证新内容实时可见（用户无需手动滚动）；
+        - 定稿/非流式（streaming=False）：若勾选「自动滚动」则滚到底，
+          否则保持原有滚动比例。
         """
         sb = widget.verticalScrollBar()
         maxv = sb.maximum()
         ratio = (sb.value() / maxv) if maxv > 0 else 1.0
         widget.setMarkdown(markdown or "")
-        if self.chk_autoscroll.isChecked():
+        if streaming or self.chk_autoscroll.isChecked():
             sb.setValue(sb.maximum())
         else:
             nv = int(sb.maximum() * ratio) if sb.maximum() > 0 else 0
@@ -939,18 +954,20 @@ class MainWindow(QMainWindow):
             if k in self._stream_txt:
                 parts.append(self._fmt_stream_message(k, self._stream_txt[k]))
         md = "\n\n---\n\n".join(parts)
-        self._apply_full_render(self.transcript, md)
+        streaming = bool(self._stream_txt)
+        self._apply_full_render(self.transcript, md, streaming=streaming)
 
     def _fmt_stream_message(self, speaker: str, text: str) -> str:
         """流式中的 A/B 消息：带「流式输出中」标记的 Markdown 片段（真实轮次未知，
         用占位标题，落定时由 _append_message 替换为正式标题）。"""
         mode = self._current_mode
         if speaker == Speaker.A.value:
-            name, color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff"
+            name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff", "#7db3ff"
         else:
-            name, color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a"
+            name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a", "#8ce3a8"
         return (
             f'<span style="color:{color}; font-weight:700;">{name}</span>'
+            f'<span style="color:{ts_color}; font-size:11px;">　🕐 {self._now()}</span>'
             f'<span style="color:#6b7686;">　流式输出中…</span>\n\n{text or ""}'
         )
 
@@ -961,9 +978,10 @@ class MainWindow(QMainWindow):
         if stream:
             c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
             head = (f'<span style="color:#e0a84c; font-weight:700;">C 评估中…</span>'
+                    f'<span style="color:#c8b070; font-size:11px;">　🕐 {self._now()}</span>'
                     f'<span style="color:#a89a7c;">（流式输出）</span>')
             md = (md + "\n\n---\n\n" if md else "") + f"{head}\n\n{stream}"
-        self._apply_full_render(self.judge_view, md)
+        self._apply_full_render(self.judge_view, md, streaming=bool(stream))
 
     def _append_system(self, text: str) -> None:
         self._history_md.append(self._fmt_system(text))
@@ -987,7 +1005,8 @@ class MainWindow(QMainWindow):
         c_label = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
         turn = payload.get("turn", "?")
         head = (f'<span style="color:{color}; font-weight:700;">⚖ 第 {turn} 轮{c_label}'
-                f'　判定：{verdict}</span>')
+                f'　判定：{verdict}</span>'
+                f'<span style="color:#c8b070; font-size:11px;">　🕐 {self._now()}</span>')
 
         reasons = payload.get("reasons") or []
         conflicts = payload.get("logic_conflicts") or []
