@@ -1,0 +1,190 @@
+"""V2 对弈系统看门狗守护进程（watchdog）。
+
+用途
+----
+守护 debate-arena-v2 的无头长跑会话（main.py --auto-start）：
+1. 进程不复存在  -> 自动拉起
+2. 进程存在但日志停滞（events.jsonl 超过 stale_mins 分钟未更新）-> 记录并强杀、重启
+3. 连续失败超过 max_crash 次 -> 停止自动拉起并告警（避免循环死重启）
+
+独立启动方式（不挂 WorkBuddy 后台 shell，防宿主回收）：
+    python watchdog.py --project D:/MobileWork/debate-arena-v2
+
+依赖：系统 Python（psutil）。可用参数见 argparse --help。
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import psutil
+except ImportError:  # 兜底：不加 psutil 也能用（只按 pidfile/cmdline 粗判）
+    psutil = None
+
+PROJECT_TAG = "debate-arena-v2"  # 用于从命令行区分 v2 与 v1
+ENTRY = "main.py"
+
+
+def setup_log(path: Path) -> logging.Logger:
+    logger = logging.getLogger("watchdog")
+    logger.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    fh = logging.FileHandler(path, encoding="utf-8")
+    fh.setFormatter(fmt)
+    ch = logging.StreamHandler()
+    ch.setFormatter(fmt)
+    logger.addHandler(fh)
+    logger.addHandler(ch)
+    return logger
+
+
+def now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def find_target(project: Path) -> int | None:
+    """返回匹配 debate-arena-v2 的 main.py 进程 PID，无则 None。
+
+    判定：cmdline[0] 可执行路径含 debate-arena-v2（或 exe 路径含），
+    且 cmdline 其余部分含 main.py。v1 的 exe 是 debate-arena（不带 v2），
+    天然区分。
+    """
+    tag = PROJECT_TAG
+    for p in psutil.process_iter(["pid", "cmdline", "exe", "name"]) if psutil else []:
+        try:
+            cmd = p.info.get("cmdline") or []
+            exe = p.info.get("exe") or ""
+            name = (p.info.get("name") or "").lower()
+            if "python" not in name:
+                continue
+            joined = " ".join(cmd) + " " + exe
+            if tag in joined and ENTRY in joined:
+                return p.info["pid"]
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return None
+
+
+def latest_session_dir(project: Path) -> Path | None:
+    logs = project / "logs"
+    if not logs.exists():
+        return None
+    dirs = sorted(logs.glob("20*/"), key=lambda d: d.stat().st_mtime, reverse=True)
+    return dirs[0] if dirs else None
+
+
+def last_event_mtime(project: Path) -> float | None:
+    """返回最近一个会话目录内 events.jsonl（或目录本身）的 mtime。"""
+    d = latest_session_dir(project)
+    if d is None:
+        return None
+    ev = d / "events.jsonl"
+    if ev.exists():
+        return ev.stat().st_mtime
+    return d.stat().st_mtime
+
+
+def spawn(project: Path, pythonw: Path, logger: logging.Logger) -> bool:
+    """拉起 V2 无头会话，脱离当前进程组（防宿主回收）。"""
+    cmd = [str(pythonw), ENTRY, "--auto-start"]
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP
+    if hasattr(subprocess, "DETACHED_PROCESS"):  # Windows
+        flags |= subprocess.DETACHED_PROCESS
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(project),
+            creationflags=flags,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        logger.info("已拉起 V2 进程 pid=%s cmd=%s", proc.pid, " ".join(cmd))
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.error("拉起 V2 失败: %s", e)
+        return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="debate-arena-v2 看门狗")
+    ap.add_argument("--project", default=r"D:\MobileWork\debate-arena-v2",
+                    help="V2 项目根目录")
+    ap.add_argument("--pythonw", default=r"D:\MobileWork\debate-arena-v2\.venv\Scripts\pythonw.exe",
+                    help="无头启动解释器（pythonw.exe）")
+    ap.add_argument("--interval", type=int, default=30,
+                    help="检测间隔秒（默认 30）")
+    ap.add_argument("--stale-mins", type=int, default=20,
+                    help="events.jsonl 超过该分钟数未更新视为卡死（默认 20，0=禁用）")
+    ap.add_argument("--max-crash", type=int, default=3,
+                    help="连续失败（拉起后很快又死/卡）退避上限（默认 3）")
+    ap.add_argument("--log", default=r"D:\MobileWork\debate-arena-v2\watchdog.log",
+                    help="守护日志路径")
+    args = ap.parse_args()
+
+    project = Path(args.project)
+    pythonw = Path(args.pythonw)
+    logger = setup_log(Path(args.log))
+    logger.info("看门狗启动 project=%s interval=%ss stale=%smin max_crash=%s",
+                project, args.interval, args.stale_mins, args.max_crash)
+    logger.info("psutil=%s", "可用" if psutil else "不可用")
+
+    crash_count = 0
+    while True:
+        pid = find_target(project)
+        mtime = last_event_mtime(project)
+        stale = False
+        if mtime is not None and args.stale_mins > 0:
+            age = time.time() - mtime
+            stale = age > args.stale_mins * 60
+
+        if pid is None:
+            logger.warning("[%s] 进程不存在，执行拉起（连续失败计数=%s）", now(), crash_count)
+            if crash_count >= args.max_crash:
+                logger.error("连续失败达 %s 次，停止自动拉起，请人工检查。退出。", args.max_crash)
+                return 2
+            ok = spawn(project, pythonw, logger)
+            # 无论拉起是否成功都累计计数，直到进程被确认"活过一轮"
+            # （见下方健康分支的递减逻辑），以此熔断反复起不来的场景
+            crash_count += 1
+            if not ok:
+                logger.error("拉起失败，crash_count=%s", crash_count)
+        elif stale:
+            logger.warning("[%s] 进程 pid=%s 存在但 events 已停滞 %.0f 分钟（>%s）",
+                           now(), pid, (time.time() - mtime) / 60, args.stale_mins)
+            try:
+                victim = psutil.Process(pid)
+                victim.terminate()
+                try:
+                    victim.wait(timeout=8)
+                except psutil.TimeoutExpired:
+                    victim.kill()
+                logger.warning("已强杀停滞进程 pid=%s", pid)
+            except Exception as e:  # noqa: BLE001
+                logger.error("强杀失败: %s", e)
+            crash_count += 1
+            if crash_count >= args.max_crash:
+                logger.error("累计强杀/失败达 %s 次，停止自动拉起，请人工检查。退出。", args.max_crash)
+                return 3
+            spawn(project, pythonw, logger)
+        else:
+            # 正常运行：进程存活且日志未停滞 => 健康，清零崩溃计数（熔断被解除）
+            crash_count = 0
+
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("watchdog 手动停止")
+        sys.exit(0)

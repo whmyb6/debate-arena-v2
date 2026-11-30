@@ -176,6 +176,25 @@ logs/<会话id>/
 - `--quiet`：不实时打印对话内容；`--no-memory` 可关闭长期记忆；
 - `analyze.py` 输出 Markdown 报告：时间分布 / 按发言方统计 / 漂移占比 / 逻辑冲突数。
 
+### 长跑守护（watchdog.py，v2.2 新增）
+
+GUI 无头会话若由 `run_in_background` 挂到宿主 shell，可能被宿主回收（曾发生在 2026-11-30，
+事件流无任何收尾事件即整体消失）。推荐用看门狗独立守护：
+
+```powershell
+# 用系统 Python（含 psutil）启动看门狗，独立守护 V2 无头会话
+python watchdog.py ^
+    --project D:\MobileWork\debate-arena-v2 ^
+    --pythonw D:\MobileWork\debate-arena-v2\.venv\Scripts\pythonw.exe ^
+    --interval 30 --stale-mins 20 --max-crash 3
+```
+
+- 检测间隔 `--interval`（默认 30s）；
+- 进程不存在 → 自动用 pythonw `--auto-start` 拉起（DETACHED_PROCESS，脱离宿主 shell）；
+- 进程存在但 `events.jsonl` 超过 `--stale-mins` 分钟未更新 → 判定卡死，强杀后重启；
+- 连续拉起/强杀失败达 `--max-crash` 次 → 熔断退出，避免循环死重启；
+- 运行日志：`watchdog.log`（项目根目录）。
+
 ## 测试
 
 ```powershell
