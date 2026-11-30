@@ -127,11 +127,18 @@ class Judicator:
         *,
         on_log=None,
         on_calling=None,
+        on_delta=None,
+        on_delta_restart=None,
     ) -> None:
         self.config = config
         self.memory = memory
         self.client = LlmClient(config.speaker_c)
         self.on_log = on_log or (lambda *args, **kwargs: None)
+        self.on_calling = on_calling or (lambda *args, **kwargs: None)
+        #: 流式增量回调（v2.4.0），透传给 C 的模型调用
+        self.on_delta = on_delta
+        #: 流式重试时通知界面清空上一块半成品（v2.4.0）
+        self.on_delta_restart = on_delta_restart
 
     # -- 主入口 ------------------------------------------------------------
 
@@ -268,11 +275,13 @@ class Judicator:
     def _call_c(
         self, messages: list[ChatMessage], *, on_log=None
     ) -> LlmResult:
-        """调用 C 模型（带重试，失败不抛出）。"""
+        """调用 C 模型（带重试，失败不抛出；v2.4.0 流式输出）。"""
         try:
             return self.client.chat_with_retry(
                 messages,
                 max_retries=max(0, int(self.config.max_retries)),
+                on_delta=self.on_delta,
+                on_restart=self.on_delta_restart,
             )
         except Exception:
             return LlmResult(ok=False, error="评估方调用异常")

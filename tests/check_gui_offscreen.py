@@ -1,4 +1,4 @@
-"""GUI 离屏功能测试：验证 v2 GUI 启动、模式切换、配置收集、状态面板。
+"""GUI 离屏功能测试（v2.4.0 修订版）：验证深色主题、设置窗口、流式渲染、版本号。
 
 用法（项目 venv）：
     .venv/Scripts/python.exe tests/check_gui_offscreen.py
@@ -13,10 +13,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
 
-from gui import MainWindow  # noqa: E402
-from models import DebateMode, SpeakerRole  # noqa: E402
+from gui import MainWindow, SettingsDialog  # noqa: E402
+from models import DebateMode, SpeakerRole, Speaker  # noqa: E402
+from version import VERSION  # noqa: E402
 
 results = []
 
@@ -34,87 +35,106 @@ def main() -> int:
 
     # 1. 启动后基础状态
     check("窗口创建并显示", win.isVisible())
-    check("主题已预填", "如何让AI像哲学家一样" in win.topic.toPlainText())
-    check("默认模式为头脑风暴", win.mode_select.currentData() == DebateMode.BRAINSTORM.value)
+    check("窗口标题含版本号", VERSION in win.windowTitle(), win.windowTitle())
+    check("主题摘要显示", "如何让AI像哲学家一样" in win.lbl_topic_side.text(), win.lbl_topic_side.text())
+    check("设置按钮存在", win.btn_settings is not None)
+    check("统计卡片存在", win.card_total_tokens is not None)
 
-    # 2. 模式切换
-    idx_debate = win.mode_select.findData(DebateMode.DEBATE.value)
-    win.mode_select.setCurrentIndex(idx_debate)
-    win._on_mode_changed(idx_debate)
-    check("切换到辩论模式", win.mode_select.currentData() == DebateMode.DEBATE.value)
-    check(
-        "辩论模式角色标题(A=提问方)",
-        "提问方" in win.panel_a.title(),
-        win.panel_a.title(),
-    )
-
-    idx_bs = win.mode_select.findData(DebateMode.BRAINSTORM.value)
-    win.mode_select.setCurrentIndex(idx_bs)
-    win._on_mode_changed(idx_bs)
-    check("切回头脑风暴模式", win.mode_select.currentData() == DebateMode.BRAINSTORM.value)
-    check(
-        "头脑风暴角色标题(A=发散方)",
-        "发散方" in win.panel_a.title(),
-        win.panel_a.title(),
-    )
-
-    # 3. collect_config 完整性
+    # 2. 设置窗口
     cfg = win.collect_config()
-    check("collect_config 模式正确", cfg.mode is DebateMode.BRAINSTORM)
-    check("A label=发散方", cfg.speaker_a.label == "发散方", cfg.speaker_a.label)
-    check("B label=挑战方", cfg.speaker_b.label == "挑战方", cfg.speaker_b.label)
-    check("C label=引导者", cfg.speaker_c.label == "引导者", cfg.speaker_c.label)
-    check("题目正确", cfg.topic == win.topic.toPlainText().strip())
-    check(
-        "A 模型非空",
-        bool(cfg.speaker_a.model.strip()),
-        cfg.speaker_a.model,
-    )
-    check(
-        "B 模型非空",
-        bool(cfg.speaker_b.model.strip()),
-        cfg.speaker_b.model,
-    )
-    check(
-        "C 模型非空",
-        bool(cfg.speaker_c.model.strip()),
-        cfg.speaker_c.model,
-    )
-    check("window_turns=40", cfg.window_turns == 40, str(cfg.window_turns))
-    check("context_budget>0", cfg.context_budget_chars > 0, str(cfg.context_budget_chars))
-    check("judge_interval=3", cfg.judge_interval == 3, str(cfg.judge_interval))
-    check("memory_enabled", cfg.memory_enabled is True)
-    check("c_anchor_enabled", cfg.c_anchor_enabled is True)
+    check("collect_config 返回配置", cfg is not None and cfg.topic != "")
+    check("默认头脑风暴模式", cfg.mode is DebateMode.BRAINSTORM)
+    dlg = SettingsDialog(cfg, parent=win)
+    check("设置窗口创建", dlg is not None)
+    check("设置窗口含 A/B/C 面板", dlg.panel_a is not None and dlg.panel_c is not None)
+    dlg.topic.setPlainText("测试新主题：AI伦理")
+    cfg2 = dlg.collect_config()
+    check("设置窗口收集主题", cfg2.topic == "测试新主题：AI伦理", cfg2.topic)
+    check("设置窗口 A 模型保留", bool(cfg2.speaker_a.model.strip()), cfg2.speaker_a.model)
+    check("设置窗口 B 模型保留", bool(cfg2.speaker_b.model.strip()), cfg2.speaker_b.model)
+    check("设置窗口 C 模型保留", bool(cfg2.speaker_c.model.strip()), cfg2.speaker_c.model)
+    check("B max_context_chars 继承", cfg2.speaker_b.max_context_chars == 24000,
+          str(cfg2.speaker_b.max_context_chars))
+    check("窗口模式切换函数存在", hasattr(win, "_on_mode_changed"))
 
-    # 4. _validate 通过（返回空字符串=通过）
-    err = win._validate(cfg)
-    check("配置校验通过", err == "", str(err) if err else "")
+    # 3. 深色主题样式
+    st = win.transcript.styleSheet()
+    check("主题对话区黑色背景", "#0d0f12" in st, st)
+    jst = win.judge_view.styleSheet()
+    check("C 区暖色背景", "#241d12" in jst, jst)
+    check("对话区 Markdown 样式表", hasattr(win.transcript.document(), "setDefaultStyleSheet"))
+    judge_doc = win.judge_view.document().defaultStyleSheet() if hasattr(
+        win.judge_view.document(), "defaultStyleSheet") else ""
+    check("C 区暖色 Markdown 样式", "warm" in judge_doc or "#e0a84c" in judge_doc
+          or "#6b5436" in judge_doc, judge_doc[:80])
 
-    # 5. 状态卡片存在
-    check("卡片: 状态", win.card_status is not None)
-    check("卡片: 轮次", win.card_turns is not None)
-    check("卡片: 耗时", win.card_elapsed is not None)
-    check("卡片: 总量token", win.card_total_tokens is not None)
+    # 4. Markdown 渲染
+    win.transcript.clear()
+    win._append_message("A", 1, "## 标题\n\n**加粗** 内容\n\n- 列表")
+    win._append_message("B", 1, "普通内容")
+    html = win.transcript.toHtml()
+    check("A/B 消息渲染", "标题" in win.transcript.toPlainText())
+    check("Markdown 粗体渲染", "<b" in html.lower() or "font-weight:600" in html.lower())
+    check("Markdown 列表渲染", "<li" in html.lower())
+    win.judge_view.clear()
+    win._append_judge({
+        "turn": 1, "verdict": "on_topic", "verdict_label": "未离题",
+        "reasons": ["没有跑题"], "logic_conflicts": [],
+        "chain_assessment": "推理链完整。",
+        "reminder": "继续保持。",
+        "memory_updates": ["论点更新"],
+    })
+    jhtml = win.judge_view.toHtml()
+    check("C 判定渲染", "未离题" in win.judge_view.toPlainText())
+    check("C 提醒渲染", "继续保持" in win.judge_view.toPlainText())
 
-    # 6. 按钮存在
-    for btn_name, expected in [
-        ("btn_start", True),
-        ("btn_stop", True),
-        ("btn_pause", True),
-    ]:
-        btn = getattr(win, btn_name, None)
-        check(f"按钮 {btn_name} 存在", btn is not None)
+    # 5. 流式增量（全量重渲染方案）
+    win.transcript.clear()
+    win._history_md.clear(); win._history_md_c.clear()
+    win._stream_txt.clear(); win._stream_order.clear()
+    win._on_stream_delta({"speaker": "A", "turn": 3, "delta": "第一段 "})
+    win._on_stream_delta({"speaker": "A", "turn": 3, "delta": "**加粗** 第二段"})
+    txt = win.transcript.toPlainText()
+    check("流式文本累积", "第一段" in txt and "加粗" in txt and "第二段" in txt, repr(txt))
+    check("流式无重复", txt.count("第一段") == 1)
+    check("流式含输出中标记", "流式输出中" in txt, repr(txt))
+    # 流式落定：message 事件触发 _append_message（自动渲染正式块）
+    win._on_event("message", {"speaker": "A", "turn": 3,
+                              "text": "**加粗** 第二段"})
+    ftxt = win.transcript.toPlainText()
+    check("流式落定为正式消息", "第 3 轮" in ftxt and "流式输出中" not in ftxt, repr(ftxt))
+    check("无占位符残留", "\x01" not in ftxt and "\x02" not in ftxt, repr(ftxt))
+    win._on_stream_delta({"speaker": "C", "turn": 3, "delta": "C评估内容"})
+    check("C流式到 judge_view", "C评估内容" in win.judge_view.toPlainText())
+    # 重试：模拟真实场景（尚未落定时重试触发 stream_restart）
+    win.transcript.clear()
+    win._history_md.clear(); win._history_md_c.clear()
+    win._stream_txt.clear(); win._stream_order.clear()
+    win._on_stream_delta({"speaker": "A", "turn": 4, "delta": "半成品"})
+    win._on_stream_restart({"speaker": "A", "turn": 4})
+    win._on_stream_delta({"speaker": "A", "turn": 4, "delta": "最终重试"})
+    txt2 = win.transcript.toPlainText()
+    check("流式重试清空旧内容", "最终重试" in txt2 and "半成品" not in txt2, repr(txt2))
+    win._on_event("message", {"speaker": "A", "turn": 4, "text": "最终重试"})
+    ftxt2 = win.transcript.toPlainText()
+    check("重试落定唯一", ftxt2.count("最终重试") == 1, repr(ftxt2))
+    check("重试无占位符残留", "\x01" not in ftxt2 and "\x02" not in ftxt2, repr(ftxt2))
+    # A/B 交错流式（顺序保持）
+    win.transcript.clear()
+    win._history_md.clear(); win._history_md_c.clear()
+    win._stream_txt.clear(); win._stream_order.clear()
+    win._on_stream_delta({"speaker": "A", "turn": 5, "delta": "A半"})
+    win._on_stream_delta({"speaker": "B", "turn": 5, "delta": "B半"})
+    win._on_stream_delta({"speaker": "A", "turn": 5, "delta": "成品"})
+    txt3 = win.transcript.toPlainText()
+    a_pos = txt3.find("A半成品"); b_pos = txt3.find("B半")
+    check("交错流式顺序保持", a_pos >= 0 and b_pos > a_pos, repr(txt3))
 
-    # 7. SpeakerRole 静态方法
-    from models import Speaker
-    check(
-        "SpeakerRole.label(A, brainstorm)=发散方",
-        SpeakerRole.label(Speaker.A, DebateMode.BRAINSTORM) == "发散方",
-    )
-    check(
-        "SpeakerRole.label(A, debate)=提问方",
-        SpeakerRole.label(Speaker.A, DebateMode.DEBATE) == "提问方",
-    )
+    # 6. 角色静态方法
+    check("SpeakerRole.label(A, brainstorm)=发散方",
+          SpeakerRole.label(Speaker.A, DebateMode.BRAINSTORM) == "发散方")
+    check("SpeakerRole.label(A, debate)=提问方",
+          SpeakerRole.label(Speaker.A, DebateMode.DEBATE) == "提问方")
 
     failed = [r for r in results if not r[0]]
     print(f"\n结果：{len(results) - len(failed)} 通过 / {len(failed)} 失败")

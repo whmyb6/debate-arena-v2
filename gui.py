@@ -1,11 +1,11 @@
-"""PySide6 主界面（v2 增强版）。
+"""PySide6 主界面（v2.4.0 增强版 · 深色主题）。
 
-在 v1 基础上：
-- 配置区新增「评估方 C」标签页（模型配置 + 连接测试）；
-- 新增「评估间隔(轮)」与「长期记忆」「C 回锚」开关；
-- 统计条增加 C 累计 tokens 与 C 评估次数；
-- 对话展示区下方新增「评估方 C 监察」面板，实时滚动显示
-  最近一次 C 的离题判定、逻辑矛盾、推理链评估与提醒。
+v2.4.0 变更：
+- 深色主题：主题对话区黑色背景 + 亮色文字，支持 Markdown 渲染；
+- C 角色输出区：深色暖色背景 + 浅色文字，支持 Markdown 渲染；
+- A/B/C 三方模型调用全部流式输出，界面逐 token 实时渲染；
+- 大模型设置集中到「设置」按钮弹出窗口（不再散落在右侧面板）；
+- 引入 v2.x.y 版本号（version.py），界面/日志统一显示。
 """
 
 from __future__ import annotations
@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtGui import QFont, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -45,7 +47,6 @@ from PySide6.QtWidgets import (
 )
 
 from config import LOG_DIR, load_config, save_config
-from llm_client import LlmClient
 from models import (
     DebateMode,
     DriftVerdict,
@@ -56,6 +57,7 @@ from models import (
     SpeakerRole,
     StopMode,
 )
+from version import VERSION, full_title
 
 
 # --------------------------------------------------------------------------
@@ -67,44 +69,95 @@ class QtBridge(QObject):
 
 
 # --------------------------------------------------------------------------
-# 样式
+# 样式（v2.4.0 深色主题）
 # --------------------------------------------------------------------------
 
 STYLE = """
-QMainWindow, QWidget { background: #f5f6f8; color: #1f2329; }
+QMainWindow, QWidget { background: #14161a; color: #e6e8eb; }
 QGroupBox {
-    background: #ffffff; border: 1px solid #e3e5e9; border-radius: 8px;
+    background: #1c1f26; border: 1px solid #2c313a; border-radius: 8px;
     margin-top: 10px; padding: 12px 10px 10px 10px; font-weight: 600;
 }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #2f6fd0; }
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #6fa8ff; }
 QLabel { font-weight: normal; }
 QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-    background: #ffffff; border: 1px solid #d8dbe0; border-radius: 5px;
+    background: #161a20; color: #e6e8eb;
+    border: 1px solid #333a45; border-radius: 5px;
     padding: 4px 6px; font-weight: normal;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-    border: 1px solid #2f6fd0;
+    border: 1px solid #6fa8ff;
 }
 QPushButton {
-    background: #ffffff; border: 1px solid #d8dbe0; border-radius: 6px;
+    background: #232831; color: #e6e8eb; border: 1px solid #3a4250; border-radius: 6px;
     padding: 7px 16px; font-weight: 600;
 }
-QPushButton:hover { background: #eef3fb; border-color: #2f6fd0; }
-QPushButton:disabled { color: #b0b4bb; background: #f2f3f5; }
+QPushButton:hover { background: #2c3442; border-color: #6fa8ff; }
+QPushButton:disabled { color: #5c6470; background: #1c1f26; }
 QPushButton#primary { background: #2f6fd0; color: #ffffff; border: none; }
-QPushButton#primary:hover { background: #245bb0; }
-QPushButton#danger { background: #d64545; color: #ffffff; border: none; }
-QPushButton#danger:hover { background: #b93a3a; }
-QTextBrowser { background: #ffffff; border: 1px solid #e3e5e9; border-radius: 8px; }
-QStatusBar { background: #eceef1; }
+QPushButton#primary:hover { background: #3a7de0; }
+QPushButton#danger { background: #b84444; color: #ffffff; border: none; }
+QPushButton#danger:hover { background: #d04f4f; }
+QTextBrowser { background: #0d0f12; color: #e6e8eb; border: 1px solid #2c313a; border-radius: 8px; }
+QStatusBar { background: #171a20; color: #9aa4b2; }
+QScrollArea { background: #14161a; border: none; }
+QTabWidget::pane { border: 1px solid #2c313a; background: #1c1f26; }
+QTabBar::tab { background: #1c1f26; color: #9aa4b2; padding: 7px 14px; border: 1px solid #2c313a; }
+QTabBar::tab:selected { background: #232831; color: #e6e8eb; }
+"""
+
+#: 对话区 Markdown 渲染的深色 CSS（QTextDocument::setDefaultStyleSheet）
+MD_STYLE_SHEET = """
+h1, h2, h3, h4 { color: #f0f2f5; font-weight: 600; }
+h1 { font-size: 20px; } h2 { font-size: 17px; } h3 { font-size: 15px; }
+table { border-collapse: collapse; margin: 6px 0; }
+th, td { border: 1px solid #3a4250; padding: 4px 9px; }
+th { background: #232831; color: #f0f2f5; }
+code { background: #232831; color: #f0b860; padding: 1px 5px; border-radius: 4px; }
+pre { background: #161a20; color: #dce3ec; padding: 9px 12px; border-radius: 6px;
+      border: 1px solid #2c313a; }
+blockquote { border-left: 3px solid #b08d57; margin: 6px 0; padding-left: 12px;
+             color: #cdbfa0; }
+a { color: #6fa8ff; }
+ul, ol { margin: 4px 0; padding-left: 24px; }
+hr { border: none; border-top: 1px solid #2c313a; margin: 8px 0; }
+"""
+
+#: C 角色区 Markdown 渲染的深色暖色 CSS
+MD_STYLE_SHEET_C = """
+h1, h2, h3, h4 { color: #f7f1e3; font-weight: 600; }
+h1 { font-size: 20px; } h2 { font-size: 17px; } h3 { font-size: 15px; }
+table { border-collapse: collapse; margin: 6px 0; }
+th, td { border: 1px solid #6b5436; padding: 4px 9px; }
+th { background: #4a3a22; color: #f7f1e3; }
+code { background: #3d3020; color: #f0c060; padding: 1px 5px; border-radius: 4px; }
+pre { background: #2a2014; color: #f3e9d2; padding: 9px 12px; border-radius: 6px;
+      border: 1px solid #6b5436; }
+blockquote { border-left: 3px solid #e0a84c; margin: 6px 0; padding-left: 12px;
+             color: #ead9b5; }
+a { color: #8fbcff; }
+ul, ol { margin: 4px 0; padding-left: 24px; }
+hr { border: none; border-top: 1px solid #6b5436; margin: 8px 0; }
 """
 
 STATS_STYLE = """
 QLabel#statCard {
-    background: #ffffff; border: 1px solid #e3e5e9; border-radius: 8px;
-    padding: 8px 14px; font-weight: 600;
+    background: #1c1f26; border: 1px solid #2c313a; border-radius: 8px;
+    padding: 8px 14px; font-weight: 600; color: #e6e8eb;
 }
-QLabel#statCaption { color: #6b7280; font-size: 11px; font-weight: normal; }
+QLabel#statCaption { color: #8b95a3; font-size: 11px; font-weight: normal; }
+"""
+
+#: 主题对话区（黑底亮字，A/B 消息）
+TRANSCRIPT_CSS = """
+QTextBrowser { background: #0d0f12; color: #e6e8eb;
+               border: 1px solid #2c313a; border-radius: 8px; }
+"""
+
+#: C 角色输出区（深色暖色背景，浅色文字）
+JUDGE_CSS = """
+QTextBrowser { background: #241d12; color: #f0e8d5;
+               border: 1px solid #5a4a2c; border-radius: 8px; }
 """
 
 
@@ -218,6 +271,187 @@ class SpeakerPanel(QGroupBox):
 
 
 # --------------------------------------------------------------------------
+# 设置窗口（v2.4.0：大模型设置集中于此）
+# --------------------------------------------------------------------------
+
+class SettingsDialog(QDialog):
+    """大模型与运行参数设置窗口。
+
+    承载 A/B/C 三方模型配置（复用 SpeakerPanel）+ 辩题/模式/窗口/预算/
+    评估间隔等运行参数。主窗口的右侧配置面板不再承载这些控件，
+    只保留「设置」按钮与统计信息。
+    """
+
+    def __init__(self, cfg: SessionConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"设置 — 模型与运行参数（v{VERSION}）")
+        self.resize(860, 720)
+        self._cfg = cfg
+        #: UI 不可编辑的进阶字段快照（设置窗口与主窗口共享的配置继承）
+        self._extra_fields: dict[str, Any] = {}
+
+        outer = QVBoxLayout(self)
+        outer.setSpacing(10)
+
+        # ---- A/B/C 模型标签页 ----
+        tabs = QTabWidget()
+        self.panel_a = SpeakerPanel(Speaker.A)
+        self.panel_b = SpeakerPanel(Speaker.B)
+        self.panel_c = SpeakerPanel(Speaker.C)
+        tabs.addTab(self.panel_a, "模型 A（发散方/提问方）")
+        tabs.addTab(self.panel_b, "模型 B（挑战方/回答方）")
+        tabs.addTab(self.panel_c, "模型 C（引导者/评估方）")
+        outer.addWidget(tabs, 1)
+
+        # ---- 辩题与运行设置 ----
+        gen = QGroupBox("辩题与运行设置")
+        gf = QFormLayout(gen)
+        gf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+
+        self.topic = QPlainTextEdit()
+        self.topic.setPlaceholderText("输入本次博弈的辩题 / 议题 / 初始设定")
+        self.topic.setFixedHeight(60)
+        gf.addRow("辩题 / 主题", self.topic)
+
+        self.mode_select = QComboBox()
+        self.mode_select.addItem(DebateMode.DEBATE.label, DebateMode.DEBATE.value)
+        self.mode_select.addItem(DebateMode.BRAINSTORM.label, DebateMode.BRAINSTORM.value)
+        self.mode_select.currentIndexChanged.connect(self._on_mode_changed)
+        gf.addRow("运行模式", self.mode_select)
+
+        self.window_turns = QSpinBox()
+        self.window_turns.setRange(1, 500)
+        gf.addRow("滑动窗口(轮)", self.window_turns)
+
+        self.context_budget = QSpinBox()
+        self.context_budget.setRange(0, 1000000)
+        self.context_budget.setSingleStep(5000)
+        self.context_budget.setSpecialValueText("不启用")
+        gf.addRow("上下文预算(字符)", self.context_budget)
+
+        self.judge_interval = QSpinBox()
+        self.judge_interval.setRange(0, 200)
+        self.judge_interval.setSpecialValueText("关闭C")
+        gf.addRow("C评估间隔(轮)", self.judge_interval)
+
+        self.anchor_interval = QSpinBox()
+        self.anchor_interval.setRange(0, 200)
+        self.anchor_interval.setSingleStep(5)
+        self.anchor_interval.setSpecialValueText("不启用")
+        gf.addRow("回锚间隔(轮)", self.anchor_interval)
+
+        self.summary_interval = QSpinBox()
+        self.summary_interval.setRange(0, 200)
+        self.summary_interval.setSingleStep(5)
+        self.summary_interval.setSpecialValueText("不启用")
+        gf.addRow("摘要间隔(轮)", self.summary_interval)
+
+        self.stop_mode = QComboBox()
+        self.stop_mode.addItem(StopMode.GRACEFUL.label, StopMode.GRACEFUL.value)
+        self.stop_mode.addItem(StopMode.IMMEDIATE.label, StopMode.IMMEDIATE.value)
+        gf.addRow("停止模式", self.stop_mode)
+
+        self.max_retries = QSpinBox()
+        self.max_retries.setRange(0, 10)
+        gf.addRow("失败重试次数", self.max_retries)
+
+        self.stall_threshold = QSpinBox()
+        self.stall_threshold.setRange(2, 999)
+        gf.addRow("连续失败自动暂停", self.stall_threshold)
+
+        sw = QHBoxLayout()
+        self.chk_memory = QCheckBox("长期记忆")
+        self.chk_memory.setChecked(True)
+        self.chk_c_anchor = QCheckBox("C可强制回锚")
+        self.chk_c_anchor.setChecked(True)
+        self.chk_raw = QCheckBox("日志保存原始响应")
+        self.chk_raw.setChecked(True)
+        sw.addWidget(self.chk_memory)
+        sw.addWidget(self.chk_c_anchor)
+        sw.addWidget(self.chk_raw)
+        sw.addStretch(1)
+        gf.addRow("", sw)
+
+        # 进阶字段（UI 展示但不可直接编辑，防误操作覆盖已调好的值）
+        adv = QLabel(
+            f"进阶：上下文预算 {cfg.context_budget_chars:,} 字符 · "
+            f"记忆注入 {cfg.memory_budget_chars} 字符 · B降级 "
+            f"{'开' if cfg.b_fallback_enabled else '关'}"
+            "（请直接编辑 config.json 精细调整）"
+        )
+        adv.setStyleSheet("color:#8b95a3; font-size:11px;")
+        gf.addRow("", adv)
+        outer.addWidget(gen)
+
+        # ---- 底部按钮 ----
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.button(QDialogButtonBox.StandardButton.Save).setText("保存")
+        btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        outer.addWidget(btns)
+
+        self._load(cfg)
+
+    # -- 读写 --------------------------------------------------------------
+
+    def _on_mode_changed(self, index: int) -> None:
+        mode = DebateMode(self.mode_select.currentData() or DebateMode.DEBATE.value)
+        self.panel_a.set_role_title(SpeakerRole.label(Speaker.A, mode))
+        self.panel_b.set_role_title(SpeakerRole.label(Speaker.B, mode))
+        self.panel_c.set_role_title(SpeakerRole.label(Speaker.C, mode))
+
+    def _load(self, cfg: SessionConfig) -> None:
+        self._cfg = cfg
+        self.panel_a.load(cfg.speaker_a)
+        self.panel_b.load(cfg.speaker_b)
+        self.panel_c.load(cfg.speaker_c)
+        self.topic.setPlainText(cfg.topic)
+        idx = self.mode_select.findData(cfg.mode.value)
+        self.mode_select.setCurrentIndex(max(0, idx))
+        self.window_turns.setValue(cfg.window_turns)
+        self.context_budget.setValue(cfg.context_budget_chars)
+        self.judge_interval.setValue(cfg.judge_interval)
+        self.anchor_interval.setValue(cfg.anchor_interval)
+        self.summary_interval.setValue(cfg.summary_interval)
+        idx = self.stop_mode.findData(cfg.stop_mode.value)
+        self.stop_mode.setCurrentIndex(max(0, idx))
+        self.max_retries.setValue(cfg.max_retries)
+        self.stall_threshold.setValue(cfg.stall_pause_threshold)
+        self.chk_memory.setChecked(cfg.memory_enabled)
+        self.chk_c_anchor.setChecked(cfg.c_anchor_enabled)
+        self.chk_raw.setChecked(cfg.log_raw_response)
+        self._on_mode_changed(self.mode_select.currentIndex())
+
+    def collect_config(self) -> SessionConfig:
+        """汇总对话框当前值 → SessionConfig（继承磁盘进阶字段）。"""
+        cfg = copy.deepcopy(self._cfg) if self._cfg is not None else SessionConfig()
+        cfg.topic = self.topic.toPlainText().strip()
+        mode = DebateMode(self.mode_select.currentData() or DebateMode.DEBATE.value)
+        cfg.mode = mode
+        cfg.speaker_a = self.panel_a.dump()
+        cfg.speaker_b = self.panel_b.dump()
+        cfg.speaker_c = self.panel_c.dump()
+        cfg.speaker_a.label = SpeakerRole.label(Speaker.A, mode)
+        cfg.speaker_b.label = SpeakerRole.label(Speaker.B, mode)
+        cfg.speaker_c.label = SpeakerRole.label(Speaker.C, mode)
+        cfg.window_turns = self.window_turns.value()
+        cfg.context_budget_chars = self.context_budget.value()
+        cfg.judge_interval = self.judge_interval.value()
+        cfg.anchor_interval = self.anchor_interval.value()
+        cfg.summary_interval = self.summary_interval.value()
+        cfg.stop_mode = StopMode(self.stop_mode.currentData())
+        cfg.max_retries = self.max_retries.value()
+        cfg.stall_pause_threshold = self.stall_threshold.value()
+        cfg.memory_enabled = self.chk_memory.isChecked()
+        cfg.c_anchor_enabled = self.chk_c_anchor.isChecked()
+        cfg.log_raw_response = self.chk_raw.isChecked()
+        return cfg
+
+
+# --------------------------------------------------------------------------
 # 统计卡片
 # --------------------------------------------------------------------------
 
@@ -247,15 +481,19 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("大模型对话博弈系统 v2  |  Tri-LLM Arena (A/B/C · 辩论/头脑风暴)")
+        self.setWindowTitle(f"大模型对话博弈系统 {full_title()} | Tri-LLM Arena (A/B/C · 辩论/头脑风暴)")
         self.resize(1500, 960)
 
         self.autosave_on_start = True
 
         self.config = load_config()
         self.orchestrator = None
-        self._turn_blocks: list[str] = []
         self._current_mode: DebateMode = self.config.mode
+        #: 自定义 Markdown 渲染状态（v2.4.0 全量流式重渲染）
+        self._history_md: list[str] = []      # 已定稿的 A/B 消息 Markdown 片段
+        self._history_md_c: list[str] = []    # 已定稿的 C 判定 Markdown 片段
+        self._stream_txt: dict[str, str] = {} # speaker -> 流式中累积文本
+        self._stream_order: list[str] = []    # 流式片段出现顺序（A/B 交错保持）
 
         self.bridge = QtBridge()
         self.bridge.event.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
@@ -324,132 +562,83 @@ class MainWindow(QMainWindow):
 
         self.transcript = QTextBrowser()
         self.transcript.setOpenExternalLinks(False)
+        self.transcript.document().setDefaultStyleSheet(MD_STYLE_SHEET)
         fnt = QFont("Microsoft YaHei UI", 10)
         self.transcript.setFont(fnt)
+        self.transcript.setStyleSheet(TRANSCRIPT_CSS)
         lv.addWidget(self.transcript, 3)
 
-        # C 监察/引导面板（v2 新增）
+        # C 监察/引导面板（v2 新增；v2.4.0 深色暖色背景 + Markdown）
         judge_box = QGroupBox("C 角色输出（引导者：出题/纠偏/总结 ｜ 评估方：离题判定/逻辑分析/提醒）")
+        judge_box.setStyleSheet(
+            "QGroupBox { background:#241d12; border:1px solid #5a4a2c; }"
+            "QGroupBox::title { color:#e0a84c; }"
+        )
         jv = QVBoxLayout(judge_box)
         jv.setContentsMargins(6, 8, 6, 6)
         self.judge_view = QTextBrowser()
         self.judge_view.setOpenExternalLinks(False)
+        self.judge_view.document().setDefaultStyleSheet(MD_STYLE_SHEET_C)
         self.judge_view.setFont(fnt)
         self.judge_view.setMinimumHeight(150)
+        self.judge_view.setStyleSheet(JUDGE_CSS)
         jv.addWidget(self.judge_view)
         lv.addWidget(judge_box, 2)
 
-        # --- 右：配置 ---
+        # --- 右：设置入口 + 状态（v2.4.0 模型设置移入设置窗口） ---
         right = QScrollArea()
         right.setWidgetResizable(True)
-        right.setMinimumWidth(480)
+        right.setMinimumWidth(340)
         panel = QWidget()
         pv = QVBoxLayout(panel)
         pv.setContentsMargins(2, 2, 8, 8)
-        pv.setSpacing(8)
+        pv.setSpacing(10)
 
-        self.tabs = QTabWidget()
-        self.panel_a = SpeakerPanel(Speaker.A)
-        self.panel_b = SpeakerPanel(Speaker.B)
-        self.panel_c = SpeakerPanel(Speaker.C)
-        self.tabs.addTab(self.panel_a, "发散方 A  |  提问方 A")
-        self.tabs.addTab(self.panel_b, "挑战方 B  |  回答方 B")
-        self.tabs.addTab(self.panel_c, "引导者 C  |  评估方 C")
-        pv.addWidget(self.tabs)
+        # 设置按钮（打开 SettingsDialog）
+        set_box = QGroupBox("模型与运行设置")
+        sv = QVBoxLayout(set_box)
+        self.btn_settings = QPushButton("⚙ 打开设置窗口")
+        self.btn_settings.setObjectName("primary")
+        self.btn_settings.setMinimumHeight(36)
+        sv.addWidget(self.btn_settings)
+        hint = QLabel(
+            "模型（A/B/C）、接口、密钥、温度、max_tokens、超时、"
+            "系统提示词、辩题与运行参数均在此设置。\n"
+            f"当前版本 v{VERSION}"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8b95a3; font-size:11px;")
+        sv.addWidget(hint)
+        pv.addWidget(set_box)
 
-        # 辩题与通用设置
-        gen = QGroupBox("辩题与运行设置")
-        gf = QFormLayout(gen)
-        gf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        # 运行中摘要（只读）
+        sum_box = QGroupBox("当前会话")
+        sf = QFormLayout(sum_box)
+        sf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self.lbl_topic_side = QLabel("（未设置）")
+        self.lbl_topic_side.setWordWrap(True)
+        self.lbl_topic_side.setStyleSheet("color:#aeb6c2;")
+        sf.addRow("主题", self.lbl_topic_side)
+        self.lbl_model_side = QLabel("-")
+        self.lbl_model_side.setWordWrap(True)
+        self.lbl_model_side.setStyleSheet("color:#8b95a3; font-size:11px;")
+        sf.addRow("模型", self.lbl_model_side)
+        pv.addWidget(sum_box)
 
-        self.topic = QPlainTextEdit()
-        self.topic.setPlaceholderText("输入本次博弈的辩题 / 议题 / 初始设定")
-        self.topic.setFixedHeight(80)
-        gf.addRow("辩题 / 主题", self.topic)
-
-        # 运行模式（v2.1 新增：对抗辩论 / 头脑风暴）
-        self.mode_select = QComboBox()
-        self.mode_select.addItem(DebateMode.DEBATE.label, DebateMode.DEBATE.value)
-        self.mode_select.addItem(DebateMode.BRAINSTORM.label, DebateMode.BRAINSTORM.value)
-        self.mode_select.currentIndexChanged.connect(self._on_mode_changed)
-        gf.addRow("运行模式", self.mode_select)
-
-        self.window_turns = QSpinBox()
-        self.window_turns.setRange(1, 500)
-        gf.addRow("滑动窗口(轮)", self.window_turns)
-
-        self.context_budget = QSpinBox()
-        self.context_budget.setRange(0, 1000000)
-        self.context_budget.setSingleStep(5000)
-        self.context_budget.setSpecialValueText("不启用")
-        gf.addRow("上下文预算(字符)", self.context_budget)
-
-        self.judge_interval = QSpinBox()
-        self.judge_interval.setRange(0, 200)
-        self.judge_interval.setSingleStep(1)
-        self.judge_interval.setSpecialValueText("关闭C")
-        gf.addRow("C评估间隔(轮)", self.judge_interval)
-
-        self.anchor_interval = QSpinBox()
-        self.anchor_interval.setRange(0, 200)
-        self.anchor_interval.setSingleStep(5)
-        self.anchor_interval.setSpecialValueText("不启用")
-        gf.addRow("回锚间隔(轮)", self.anchor_interval)
-
-        self.summary_interval = QSpinBox()
-        self.summary_interval.setRange(0, 200)
-        self.summary_interval.setSingleStep(5)
-        self.summary_interval.setSpecialValueText("不启用")
-        gf.addRow("摘要间隔(轮)", self.summary_interval)
-
-        self.stop_mode = QComboBox()
-        self.stop_mode.addItem(StopMode.GRACEFUL.label, StopMode.GRACEFUL.value)
-        self.stop_mode.addItem(StopMode.IMMEDIATE.label, StopMode.IMMEDIATE.value)
-        gf.addRow("停止模式", self.stop_mode)
-
-        self.max_retries = QSpinBox()
-        self.max_retries.setRange(0, 10)
-        gf.addRow("失败重试次数", self.max_retries)
-
-        self.stall_threshold = QSpinBox()
-        self.stall_threshold.setRange(2, 999)
-        gf.addRow("连续失败自动暂停", self.stall_threshold)
-
-        # v2 增强开关
-        sw1 = QHBoxLayout()
-        self.chk_memory = QCheckBox("长期记忆")
-        self.chk_memory.setChecked(True)
-        self.chk_c_anchor = QCheckBox("C可强制回锚")
-        self.chk_c_anchor.setChecked(True)
-        self.chk_raw = QCheckBox("日志保存原始响应")
-        self.chk_raw.setChecked(True)
-        sw1.addWidget(self.chk_memory)
-        sw1.addWidget(self.chk_c_anchor)
-        sw1.addWidget(self.chk_raw)
-        sw1.addStretch(1)
-        gf.addRow("", sw1)
-
-        pv.addWidget(gen)
-
-        # 操作按钮
+        # 快捷操作
         ops = QGroupBox("操作")
         ov = QVBoxLayout(ops)
         r1 = QHBoxLayout()
-        self.btn_save = QPushButton("保存配置")
-        self.btn_load = QPushButton("加载配置")
-        r1.addWidget(self.btn_save)
-        r1.addWidget(self.btn_load)
+        self.btn_open_logs = QPushButton("打开日志目录")
+        self.btn_export = QPushButton("导出记录")
+        r1.addWidget(self.btn_open_logs)
+        r1.addWidget(self.btn_export)
         ov.addLayout(r1)
         r2 = QHBoxLayout()
-        self.btn_copy = QPushButton("复制 A 配置到 B")
-        btn_copy_c = QPushButton("复制 A 配置到 C")
-        r2.addWidget(self.btn_copy)
-        r2.addWidget(btn_copy_c)
+        self.btn_clear = QPushButton("清空显示")
+        r2.addWidget(self.btn_clear)
+        r2.addStretch(1)
         ov.addLayout(r2)
-        r3 = QHBoxLayout()
-        self.btn_open_logs = QPushButton("打开日志目录")
-        r3.addWidget(self.btn_open_logs)
-        ov.addLayout(r3)
         pv.addWidget(ops)
         pv.addStretch(1)
 
@@ -458,7 +647,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(1, 1)
         outer.addWidget(splitter, 1)
 
         # ==== 底部控制 ====
@@ -468,14 +657,9 @@ class MainWindow(QMainWindow):
         self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止对话")
         self.btn_stop.setObjectName("danger")
-        self.btn_export = QPushButton("导出记录")
-        self.btn_clear = QPushButton("清空显示")
         ctrl.addWidget(self.btn_start)
         ctrl.addWidget(self.btn_pause)
         ctrl.addWidget(self.btn_stop)
-        ctrl.addSpacing(20)
-        ctrl.addWidget(self.btn_export)
-        ctrl.addWidget(self.btn_clear)
         ctrl.addStretch(1)
         self.lbl_logdir = QLabel("")
         self.lbl_logdir.setObjectName("statCaption")
@@ -487,110 +671,67 @@ class MainWindow(QMainWindow):
         self.setStatusBar(self.status)
         self.status.showMessage("就绪")
 
-        # ==== 信号连接 ====
+        # ==== 信号连接（v2.4.0：模型设置走设置窗口） ====
         self.btn_start.clicked.connect(self._on_start)
         self.btn_stop.clicked.connect(self._on_stop)
         self.btn_pause.clicked.connect(self._on_pause)
-        self.btn_save.clicked.connect(self._on_save_config)
-        self.btn_load.clicked.connect(self._on_load_config)
-        self.btn_copy.clicked.connect(lambda: self._on_copy_to(Speaker.B))
-        btn_copy_c.clicked.connect(lambda: self._on_copy_to(Speaker.C))
+        self.btn_settings.clicked.connect(self._on_open_settings)
         self.btn_open_logs.clicked.connect(self._on_open_logs)
         self.btn_export.clicked.connect(self._on_export)
         self.btn_clear.clicked.connect(self._on_clear)
-        self.panel_a.btn_test.clicked.connect(lambda: self._on_test(Speaker.A))
-        self.panel_b.btn_test.clicked.connect(lambda: self._on_test(Speaker.B))
-        self.panel_c.btn_test.clicked.connect(lambda: self._on_test(Speaker.C))
-
-        # 运行中热更新
-        self.window_turns.valueChanged.connect(self._on_hot_update_window)
-        self.context_budget.valueChanged.connect(self._on_hot_update_context_budget)
-        self.judge_interval.valueChanged.connect(self._on_hot_update_judge)
-        self.anchor_interval.valueChanged.connect(self._on_hot_update_anchor)
-        self.summary_interval.valueChanged.connect(self._on_hot_update_summary)
 
     def _on_mode_changed(self, index: int) -> None:
-        """切换运行模式时，同步面板标题与 C 提示文案。"""
+        """切换运行模式时，同步面板标题与 C 提示文案（设置窗口内）。"""
         mode = DebateMode(self.mode_select.currentData() or DebateMode.DEBATE.value)
-        self._apply_mode_ui(mode)
         if self.orchestrator is not None and self.orchestrator.is_running:
             self.status.showMessage("运行模式已切换（下一次启动会话时生效）")
         else:
             self.status.showMessage(f"运行模式：{mode.label}")
 
-    def _apply_mode_ui(self, mode: DebateMode) -> None:
-        """按模式刷新界面上的角色称谓。"""
-        self.panel_a.set_role_title(SpeakerRole.label(Speaker.A, mode))
-        self.panel_b.set_role_title(SpeakerRole.label(Speaker.B, mode))
-        self.panel_c.set_role_title(SpeakerRole.label(Speaker.C, mode))
-        placeholder = (
-            "该模型的系统提示词（人设与行为约束）。\n引导者 C 无需填写：系统会自动生成引导指令。"
-            if mode is DebateMode.BRAINSTORM
-            else "该模型的系统提示词（人设与行为约束）。\n评估方 C 无需填写：系统会自动生成评估指令。"
+    def _refresh_mode_ui(self, mode: DebateMode) -> None:
+        """按当前模式刷新主窗口摘要（标题与模型信息）。"""
+        topic_text = self.config.topic if self.config else ""
+        self.lbl_topic_side.setText(topic_text or "（未设置）")
+        model_a = (self.config.speaker_a.model or "—") if self.config else "—"
+        model_b = (self.config.speaker_b.model or "—") if self.config else "—"
+        model_c = (self.config.speaker_c.model or "—") if self.config else "—"
+        self.lbl_model_side.setText(
+            f"A: {model_a}\nB: {model_b}\nC: {model_c}"
         )
-        self.panel_c.system_prompt.setPlaceholderText(placeholder)
         self.lbl_topic_show.setText(
-            f"主题：{self.topic.toPlainText().strip() or '（未设置）'}"
+            f"主题：{topic_text or '（未设置）'}"
             if mode is DebateMode.BRAINSTORM
-            else f"辩题：{self.topic.toPlainText().strip() or '（未设置）'}"
+            else f"辩题：{topic_text or '（未设置）'}"
         )
 
-    # -- 配置读写 ----------------------------------------------------------
+    # -- 配置读写（v2.4.0：模型设置存于 self.config，编辑走设置窗口） ------
 
     def _load_config_into_ui(self) -> None:
         cfg = self.config
-        self.panel_a.load(cfg.speaker_a)
-        self.panel_b.load(cfg.speaker_b)
-        self.panel_c.load(cfg.speaker_c)
-        self.topic.setPlainText(cfg.topic)
-        idx = self.mode_select.findData(cfg.mode.value)
-        self.mode_select.setCurrentIndex(max(0, idx))
-        self.window_turns.setValue(cfg.window_turns)
-        self.context_budget.setValue(cfg.context_budget_chars)
-        self.judge_interval.setValue(cfg.judge_interval)
-        self.anchor_interval.setValue(cfg.anchor_interval)
-        self.summary_interval.setValue(cfg.summary_interval)
-        idx = self.stop_mode.findData(cfg.stop_mode.value)
-        self.stop_mode.setCurrentIndex(max(0, idx))
-        self.max_retries.setValue(cfg.max_retries)
-        self.stall_threshold.setValue(cfg.stall_pause_threshold)
-        self.chk_memory.setChecked(cfg.memory_enabled)
-        self.chk_c_anchor.setChecked(cfg.c_anchor_enabled)
-        self.chk_raw.setChecked(cfg.log_raw_response)
-        self.lbl_topic_show.setText(
-            f"主题：{cfg.topic or '（未设置）'}"
-            if cfg.mode is DebateMode.BRAINSTORM
-            else f"辩题：{cfg.topic or '（未设置）'}"
-        )
-        self._apply_mode_ui(cfg.mode)
+        self._refresh_mode_ui(cfg.mode)
 
     def collect_config(self) -> SessionConfig:
-        cfg = copy.deepcopy(self.config) if self.config is not None else SessionConfig()
-        # 从 UI 控件覆盖用户可见字段；UI 不可见的进阶字段
-        # （max_context_chars / memory_budget_chars / b_fallback_enabled 等）
-        # 继承磁盘已加载值，避免启动时被默认值覆盖丢失。
-        cfg.topic = self.topic.toPlainText().strip()
-        mode = DebateMode(self.mode_select.currentData() or DebateMode.DEBATE.value)
-        cfg.mode = mode
-        cfg.speaker_a = self.panel_a.dump()
-        cfg.speaker_b = self.panel_b.dump()
-        cfg.speaker_c = self.panel_c.dump()
-        # 角色称谓随模式修正（dump 使用的是固定 label）
-        cfg.speaker_a.label = SpeakerRole.label(Speaker.A, mode)
-        cfg.speaker_b.label = SpeakerRole.label(Speaker.B, mode)
-        cfg.speaker_c.label = SpeakerRole.label(Speaker.C, mode)
-        cfg.window_turns = self.window_turns.value()
-        cfg.context_budget_chars = self.context_budget.value()
-        cfg.judge_interval = self.judge_interval.value()
-        cfg.anchor_interval = self.anchor_interval.value()
-        cfg.summary_interval = self.summary_interval.value()
-        cfg.stop_mode = StopMode(self.stop_mode.currentData())
-        cfg.max_retries = self.max_retries.value()
-        cfg.stall_pause_threshold = self.stall_threshold.value()
-        cfg.memory_enabled = self.chk_memory.isChecked()
-        cfg.c_anchor_enabled = self.chk_c_anchor.isChecked()
-        cfg.log_raw_response = self.chk_raw.isChecked()
-        return cfg
+        """主窗口的配置 = 内存中的 self.config（设置窗口保存后更新）。"""
+        return copy.deepcopy(self.config) if self.config is not None else SessionConfig()
+
+    # -- 设置窗口 ----------------------------------------------------------
+
+    def _on_open_settings(self) -> None:
+        """打开设置窗口；保存后更新 self.config 并落盘。"""
+        if self.orchestrator is not None and self.orchestrator.is_running:
+            QMessageBox.information(
+                self, "提示",
+                "对话运行中，设置修改将在下次启动会话时生效。",
+            )
+        dlg = SettingsDialog(self.collect_config(), parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_cfg = dlg.collect_config()
+            self.config = new_cfg
+            self._current_mode = new_cfg.mode
+            if self.autosave_on_start:
+                save_config(new_cfg)
+            self._refresh_mode_ui(new_cfg.mode)
+            self.status.showMessage("设置已保存并生效（下次启动会话使用新配置）")
 
     # -- 控制逻辑 ----------------------------------------------------------
 
@@ -622,12 +763,16 @@ class MainWindow(QMainWindow):
         if self.autosave_on_start:
             save_config(cfg)
 
-        self._turn_blocks.clear()
+        self._history_md.clear()
+        self._history_md_c.clear()
+        self._stream_txt.clear()
+        self._stream_order.clear()
         self.transcript.clear()
         self.judge_view.clear()
         self.lbl_topic_show.setText(
             f"主题：{cfg.topic}" if cfg.mode is DebateMode.BRAINSTORM else f"辩题：{cfg.topic}"
         )
+        self._refresh_mode_ui(cfg.mode)
         self.lbl_estimate.setText("")
 
         from orchestrator import Orchestrator
@@ -647,7 +792,7 @@ class MainWindow(QMainWindow):
         mode_label = cfg.mode.label
         kickoff_note = "，由引导者 C 开场出题" if cfg.mode is DebateMode.BRAINSTORM else "，含评估方 C"
         self._append_system(
-            f"会话已启动（v2 增强版 · {mode_label}模式{kickoff_note}）。"
+            f"会话已启动（v{VERSION} · {mode_label}模式{kickoff_note}）。"
             f"日志目录：{self.orchestrator.session_dir}"
         )
         self._set_running_state(RunState.RUNNING)
@@ -659,7 +804,7 @@ class MainWindow(QMainWindow):
         if not self.orchestrator.is_running:
             self.status.showMessage("当前没有正在进行的对话。")
             return
-        mode = StopMode(self.stop_mode.currentData())
+        mode = self.config.stop_mode if self.config else StopMode.GRACEFUL
         immediate = mode is StopMode.IMMEDIATE
         self._set_running_state(RunState.STOPPING)
         self.status.showMessage("正在停止…")
@@ -687,63 +832,7 @@ class MainWindow(QMainWindow):
             self.btn_pause.setText("暂停")
             self.status.showMessage("已继续")
 
-    # -- 运行中热更新 ------------------------------------------------------
-
-    def _on_hot_update_window(self, value: int) -> None:
-        if self.orchestrator is not None and self.orchestrator.is_running:
-            real = self.orchestrator.update_window_turns(value)
-            self.window_turns.setValue(real)
-        else:
-            self.status.showMessage(f"滑动窗口已设为 {value} 轮（下次启动生效）")
-
-    def _on_hot_update_context_budget(self, value: int) -> None:
-        if self.orchestrator is not None and self.orchestrator.is_running:
-            self.orchestrator.update_context_budget(value)
-        else:
-            self.status.showMessage(f"上下文预算已设为 {value} 字符（下次启动生效）")
-
-    def _on_hot_update_judge(self, value: int) -> None:
-        if self.orchestrator is not None and self.orchestrator.is_running:
-            self.orchestrator.update_judge_interval(value)
-        else:
-            self.status.showMessage(f"C 评估间隔已设为每 {value} 轮（下次启动生效）")
-
-    def _on_hot_update_anchor(self, value: int) -> None:
-        if self.orchestrator is not None and self.orchestrator.is_running:
-            self.orchestrator.update_anchor_interval(value)
-        else:
-            self.status.showMessage(f"回锚间隔已设为每 {value} 轮（下次启动生效）")
-
-    def _on_hot_update_summary(self, value: int) -> None:
-        if self.orchestrator is not None and self.orchestrator.is_running:
-            self.orchestrator.update_summary_interval(value)
-        else:
-            self.status.showMessage(f"摘要间隔已设为每 {value} 轮（下次启动生效）")
-
-    def _on_test(self, speaker: Speaker) -> None:
-        panel = {
-            Speaker.A: self.panel_a,
-            Speaker.B: self.panel_b,
-            Speaker.C: self.panel_c,
-        }[speaker]
-        cfg = self.collect_config()
-        sp = cfg.get_speaker(speaker)
-        if not sp.base_url.strip() or not sp.model.strip():
-            panel.set_test_result(False, "请先填写接口地址与模型名")
-            return
-        panel.set_test_result(True, "测试中…")
-        QTimer.singleShot(50, lambda: self._do_test(speaker, sp, panel))
-
-    def _do_test(self, speaker: Speaker, sp: SpeakerConfig, panel: SpeakerPanel) -> None:
-        result = LlmClient(sp).test_connection()
-        if result.ok:
-            preview = (result.text or "").strip().replace("\n", " ")[:60]
-            panel.set_test_result(
-                True,
-                f"连接成功（{result.latency_ms} ms）：{preview}",
-            )
-        else:
-            panel.set_test_result(False, f"连接失败：{result.error}")
+    # -- 运行参数（已移入设置窗口，主窗口不再有热更新控件） --------------
 
     # -- 配置按钮 ----------------------------------------------------------
 
@@ -759,24 +848,6 @@ class MainWindow(QMainWindow):
         self.config = cfg
         self._load_config_into_ui()
         self.status.showMessage("已加载已保存的配置")
-
-    def _on_copy_to(self, target_speaker: Speaker) -> None:
-        cfg = self.collect_config()
-        src = cfg.speaker_a
-        target = cfg.get_speaker(target_speaker)
-        target.base_url = src.base_url
-        target.api_key = src.api_key
-        target.model = src.model
-        target.temperature = src.temperature
-        target.max_tokens = src.max_tokens
-        target.timeout = src.timeout
-        target.extra_headers = dict(src.extra_headers)
-        panel = {
-            Speaker.B: self.panel_b,
-            Speaker.C: self.panel_c,
-        }[target_speaker]
-        panel.load(target)
-        self.status.showMessage(f"已复制 A 的连接配置到 {target_speaker.value}（保留其系统提示词）")
 
     def _on_open_logs(self) -> None:
         target = LOG_DIR
@@ -804,80 +875,171 @@ class MainWindow(QMainWindow):
     def _on_clear(self) -> None:
         self.transcript.clear()
         self.judge_view.clear()
-        self._turn_blocks.clear()
+        self._history_md.clear()
+        self._history_md_c.clear()
+        self._stream_txt.clear()
+        self._stream_order.clear()
 
     # -- 事件处理（主线程）------------------------------------------------
 
-    def _append_system(self, text: str) -> None:
-        self._append_html(
-            f'<div style="color:#6b7280; font-size:12px; margin:6px 0;">'
-            f'〔系统〕{self._esc(text)}</div>'
-        )
+    # -- Markdown + 流式渲染核心（v2.4.0 全量重渲染） ----------------------
 
     def _append_message(self, speaker: str, turn: int, text: str) -> None:
+        """整段 A/B 消息落定（流式结束或非流式路径）。
+
+        把消息追加到片段队列，然后触发对主对话区（黑底亮字）的全量重渲染。
+        """
+        seg = self._fmt_message(speaker, turn, text)
+        self._history_md.append(seg)
+        self._stream_txt.pop(speaker, None)
+        self._render_transcript()
+
+    def _fmt_message(self, speaker: str, turn: int, text: str) -> str:
+        """A/B 消息 → Markdown 片段（彩色角色名 + 第 N 轮 + 正文）。"""
         mode = self._current_mode
         if speaker == Speaker.A.value:
-            name = SpeakerRole.label(Speaker.A, mode) + " A"
-            color, bg = "#2f6fd0", "#eef3fb"
+            name, color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff"
         elif speaker == Speaker.B.value:
-            name = SpeakerRole.label(Speaker.B, mode) + " B"
-            color, bg = "#1a7f37", "#eef9f0"
+            name, color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a"
         else:
-            name = SpeakerRole.label(Speaker.C, mode) + " C"
-            color, bg = "#7F77DD", "#EEEDFE"
-        body = self._esc(text).replace("\n", "<br>")
-        self._append_html(
-            f'<div style="margin:10px 0;">'
-            f'<div style="color:{color}; font-weight:600; margin-bottom:3px;">'
-            f'{name}　<span style="color:#9aa0a6; font-weight:400; font-size:12px;">'
-            f'第 {turn} 轮</span></div>'
-            f'<div style="background:{bg}; border-radius:8px; padding:9px 12px; '
-            f'line-height:1.65;">{body}</div></div>'
+            name, color = SpeakerRole.label(Speaker.C, mode) + " C", "#e0a84c"
+        body = (text or "").strip() or "（空）"
+        return (
+            f'<span style="color:{color}; font-weight:700;">{name}</span>'
+            f'<span style="color:#6b7686;">　第 {turn} 轮</span>\n\n{body}'
         )
 
-    def _append_html(self, html: str) -> None:
-        self.transcript.append(html)
+    def _fmt_system(self, text: str) -> str:
+        return f'<span style="color:#8b95a3; font-size:12px;">〔系统〕{self._esc(text)}</span>'
+
+    def _apply_full_render(self, widget: QTextBrowser, markdown: str) -> None:
+        """全量 setMarkdown 重渲染 + 滚动位置保持。
+
+        流式高频调用：每次重建 document，因此需保存/恢复滚动条比例
+        （绝对 value 在文本长度变化后失效，用比例换算）。
+        """
+        sb = widget.verticalScrollBar()
+        maxv = sb.maximum()
+        ratio = (sb.value() / maxv) if maxv > 0 else 1.0
+        widget.setMarkdown(markdown or "")
         if self.chk_autoscroll.isChecked():
-            self.transcript.moveCursor(QTextCursor.MoveOperation.End)
+            sb.setValue(sb.maximum())
+        else:
+            nv = int(sb.maximum() * ratio) if sb.maximum() > 0 else 0
+            sb.setValue(nv)
+
+    def _render_transcript(self) -> None:
+        """全量重渲染主对话区（A/B 消息 + 流式中文本）。
+
+        顺序由片段队列保证；流式片段引用 _stream_txt 的最新累积文本。
+        """
+        parts = list(self._history_md)
+        # 流式中片段（按 _stream_order 顺序追加，保持 A/B 交错顺序）
+        for k in self._stream_order:
+            if k in self._stream_txt:
+                parts.append(self._fmt_stream_message(k, self._stream_txt[k]))
+        md = "\n\n---\n\n".join(parts)
+        self._apply_full_render(self.transcript, md)
+
+    def _fmt_stream_message(self, speaker: str, text: str) -> str:
+        """流式中的 A/B 消息：带「流式输出中」标记的 Markdown 片段（真实轮次未知，
+        用占位标题，落定时由 _append_message 替换为正式标题）。"""
+        mode = self._current_mode
+        if speaker == Speaker.A.value:
+            name, color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff"
+        else:
+            name, color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a"
+        return (
+            f'<span style="color:{color}; font-weight:700;">{name}</span>'
+            f'<span style="color:#6b7686;">　流式输出中…</span>\n\n{text or ""}'
+        )
+
+    def _render_judge(self) -> None:
+        """全量重渲染 C 角色区（暖色背景，判定/证据/矛盾/提醒）。"""
+        md = "\n\n---\n\n".join(self._history_md_c)
+        stream = self._stream_txt.get(Speaker.C.value)
+        if stream:
+            c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
+            head = (f'<span style="color:#e0a84c; font-weight:700;">C 评估中…</span>'
+                    f'<span style="color:#a89a7c;">（流式输出）</span>')
+            md = (md + "\n\n---\n\n" if md else "") + f"{head}\n\n{stream}"
+        self._apply_full_render(self.judge_view, md)
+
+    def _append_system(self, text: str) -> None:
+        self._history_md.append(self._fmt_system(text))
+        self._render_transcript()
 
     def _append_judge(self, payload: dict) -> None:
-        """渲染 C 角色的监查/引导结果（v2 新增，按模式措辞）。"""
+        """C 判定/引导结果落定（暖色卡片，Markdown 结构）。"""
+        seg = self._fmt_judge(payload)
+        self._history_md_c.append(seg)
+        self._stream_txt.pop(Speaker.C.value, None)
+        self._render_judge()
+
+    def _fmt_judge(self, payload: dict) -> str:
+        """C 判定 → Markdown 片段（引用块头部 + 列表 + 提醒高亮）。"""
         verdict = str(payload.get("verdict_label", payload.get("verdict", "?")))
         color = {
-            "未离题": "#1a7f37",
-            "轻度漂移": "#b45309",
-            "严重离题": "#d64545",
-        }.get(verdict, "#1f2329")
+            "未离题": "#7fd08a",
+            "轻度漂移": "#e0a84c",
+            "严重离题": "#e06565",
+        }.get(verdict, "#f0e8d5")
         c_label = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
-        parts = [f'<div style="margin:6px 0;">'
-                 f'<span style="color:{color}; font-weight:600;">⚖ 第 {payload.get("turn","?")} 轮{c_label}'
-                 f'　判定：{verdict}</span></div>']
+        turn = payload.get("turn", "?")
+        head = (f'<span style="color:{color}; font-weight:700;">⚖ 第 {turn} 轮{c_label}'
+                f'　判定：{verdict}</span>')
+
         reasons = payload.get("reasons") or []
+        conflicts = payload.get("logic_conflicts") or []
+        chain = payload.get("chain_assessment") or ""
+        reminder = payload.get("reminder") or ""
+        mup = payload.get("memory_updates") or []
+
+        lines: list[str] = [head]
         if reasons:
             what = "纠偏证据" if self._current_mode is DebateMode.BRAINSTORM else "漂移证据"
-            parts.append(f'<div style="color:#b45309; margin:2px 0;">{what}：'
-                         f'{self._esc("；".join(reasons)[:200])}</div>')
-        conflicts = payload.get("logic_conflicts") or []
+            lines.append(f"**{what}**")
+            lines.extend(f"- {r}" for r in reasons)
         if conflicts:
-            parts.append(f'<div style="color:#d64545; margin:2px 0;">逻辑矛盾：'
-                         f'{self._esc("；".join(conflicts)[:300])}</div>')
-        chain = payload.get("chain_assessment") or ""
+            lines.append("**逻辑矛盾**")
+            lines.extend(f"- ⚠ {c}" for c in conflicts)
         if chain:
             what = "产出评估" if self._current_mode is DebateMode.BRAINSTORM else "推理链"
-            parts.append(f'<div style="color:#1f2329; margin:2px 0;">{what}：{self._esc(chain)}</div>')
-        reminder = payload.get("reminder") or ""
+            lines.append(f"**{what}**：{chain}")
+        md_body = "\n".join(lines)
         if reminder:
             what = "引导双方" if self._current_mode is DebateMode.BRAINSTORM else "提醒双方"
-            parts.append(f'<div style="color:#534AB7; margin:2px 0; background:#EEEDFE; '
-                         f'border-radius:6px; padding:6px 8px;">{what}：{self._esc(reminder)}</div>')
-        mup = payload.get("memory_updates") or []
+            lines.append('')
+            lines.append(f'<span style="color:#eadaa8; font-weight:700;">{what}：</span>'
+                         f'<span style="color:#f3e9d2;">{self._esc(reminder)}</span>')
+            md_body = "\n".join(lines)
         if mup:
-            parts.append(f'<div style="color:#6b7280; font-size:12px; margin:2px 0;">'
-                         f'记忆更新：{self._esc("；".join(mup)[:150])}</div>')
-        parts.append('<hr style="border:none; border-top:1px solid #e3e5e9; margin:6px 0;">')
-        self.judge_view.append("".join(parts))
-        if self.chk_autoscroll.isChecked():
-            self.judge_view.moveCursor(QTextCursor.MoveOperation.End)
+            md_body += ('\n\n<span style="color:#a89a7c; font-size:12px;">'
+                        f'记忆更新：{self._esc("；".join(mup)[:180])}</span>')
+        # 引用块包裹为暖色卡片样式（blockquote CSS 有暖色左边框）
+        return f"> {md_body.replace(chr(10), chr(10) + '> ')}" if md_body else "> （无详细内容）"
+
+    def _on_stream_delta(self, payload: dict) -> None:
+        speaker = str(payload.get("speaker", "A"))
+        delta = str(payload.get("delta", ""))
+        old = self._stream_txt.get(speaker, "")
+        self._stream_txt[speaker] = old + delta
+        if speaker not in self._stream_order:
+            self._stream_order.append(speaker)
+        if speaker == Speaker.C.value:
+            self._render_judge()
+        else:
+            self._render_transcript()
+
+    def _on_stream_restart(self, payload: dict) -> None:
+        """流式重试：清空上一段半成品，重新开始。"""
+        speaker = str(payload.get("speaker", "A"))
+        self._stream_txt.pop(speaker, None)
+        if speaker == Speaker.C.value:
+            self._render_judge()
+        else:
+            self._render_transcript()
+        self.status.showMessage(f"{speaker} 正在重新生成（重试）…")
 
     @staticmethod
     def _esc(text: str) -> str:
@@ -890,11 +1052,17 @@ class MainWindow(QMainWindow):
 
     def _on_event(self, event_type: str, payload: dict) -> None:
         if event_type == "message":
+            # 整段消息到达：流式文本落定为正式消息
+            speaker = payload.get("speaker", "A")
             self._append_message(
-                payload.get("speaker", "A"),
+                speaker,
                 int(payload.get("turn", 0)),
                 payload.get("text", ""),
             )
+        elif event_type == "stream_delta":
+            self._on_stream_delta(payload)
+        elif event_type == "stream_restart":
+            self._on_stream_restart(payload)
         elif event_type == "log":
             msg = payload.get("message", "")
             level = payload.get("level", "info")
@@ -908,6 +1076,7 @@ class MainWindow(QMainWindow):
         elif event_type == "stats":
             self._apply_stats(payload)
         elif event_type == "judge":
+            # C 判定到达：流式文本落定为正式判定
             self._append_judge(payload)
             c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
             self.status.showMessage(f"C {c_what}完成：{payload.get('verdict_label','')}")

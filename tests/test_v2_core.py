@@ -490,7 +490,15 @@ class _MockClient:
         )
 
     def chat_with_retry(self, messages, *, max_retries=3, cancel_event=None, on_retry=None,
-                        auto_expand_tokens=True, token_ceiling=32768):
+                        auto_expand_tokens=True, token_ceiling=32768,
+                        on_delta=None, on_restart=None):
+        # v2.4.0 流式：mock 一次性全量回调（等价流式输出）
+        if on_delta is not None:
+            result = self.chat(messages, cancel_event=cancel_event)
+            if result.ok and result.text:
+                for fragment in [result.text]:
+                    on_delta(fragment)
+            return result
         return self.chat(messages, cancel_event=cancel_event)
 
     def test_connection(self, timeout=20.0):

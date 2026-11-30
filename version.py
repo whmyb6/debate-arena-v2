@@ -1,0 +1,57 @@
+"""版本号管理（v2.x.y 语义化小版本）。
+
+规则（用户约定）：
+- y（patch）：每修改一个功能 / 修复一个 bug，y +1；
+- x（minor）：每增加一个新功能，x +1（y 归零）。
+
+当前版本：2.4.0
+  - 2.4.0 本次迭代新增（x +1）：
+      · 主题对话界面改为黑色背景 + 亮色文字，支持 Markdown 渲染；
+      · C 角色输出区改为深色暖色背景 + 浅色文字，支持 Markdown 渲染；
+      · 大模型输出全部改为流式输出（A/B/C 与降级路径）；
+      · 大模型设置集中到「设置」按钮窗口；
+      · 新增 v2.x.y 版本号机制（本文件）。
+"""
+
+APP_NAME = "大模型对话博弈系统 v2"
+VERSION = "2.4.0"
+VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
+
+
+def version_string() -> str:
+    """形如 v2.4.0。"""
+    return f"v{VERSION}"
+
+
+def full_title() -> str:
+    """窗口标题用：Tri-LLM Arena v2.4.0。"""
+    return f"Tri-LLM Arena {version_string()}"
+
+
+def bump(segment: str = "patch") -> str:
+    """按规则生成下一个版本号字符串（不写入本文件，仅提示）。
+
+    segment: 'major' | 'minor' | 'patch'
+      修改功能 -> patch(y+1)；新增功能 -> minor(x+1)；大版本 -> major。
+    """
+    global VERSION
+    mj, mn, pt = VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH
+    if segment == "major":
+        mj, mn, pt = mj + 1, 0, 0
+    elif segment == "minor":
+        mn, pt = mn + 1, 0
+    else:
+        pt += 1
+    return f"{mj}.{mn}.{pt}"
+
+
+__all__ = [
+    "APP_NAME",
+    "VERSION",
+    "VERSION_MAJOR",
+    "VERSION_MINOR",
+    "VERSION_PATCH",
+    "version_string",
+    "full_title",
+    "bump",
+]

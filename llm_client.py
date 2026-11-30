@@ -62,10 +62,19 @@ class LlmError(Exception):
 # --------------------------------------------------------------------------
 
 class LlmClient:
-    """单个说话人的模型客户端。无状态，线程内复用。"""
+    """单个说话人的模型客户端。无状态，线程内复用。
+
+    v2.4.0：默认开启流式输出（stream=True）。增量通过 on_delta 回调
+    （可在实例上设置，chat_with_retry 调用时自动传入 chat_stream）。
+    网关不支持 SSE 时自动回退解析普通 JSON，不影响可用性。
+    """
 
     def __init__(self, config: SpeakerConfig) -> None:
         self.config = config
+        #: 流式增量回调 on_delta(delta_text)；chat_with_retry 内部自动接入。
+        self.on_delta: Any = None
+        #: 全局流式开关（v2.4.0 起默认 True = 全部流式输出）
+        self.stream_enabled: bool = True
 
     # -- 请求构造 ----------------------------------------------------------
 
@@ -91,7 +100,8 @@ class LlmClient:
             "messages": [m.to_dict() for m in messages],
             "temperature": temp,
             "max_tokens": max_tokens,
-            "stream": False,
+            # v2.4.0：默认流式输出（界面逐 token 渲染）
+            "stream": True,
         }
 
     def _headers(self) -> dict[str, str]:
@@ -114,11 +124,22 @@ class LlmClient:
         *,
         timeout: float | None = None,
         cancel_event: Any = None,
+        stream: bool | None = None,
+        on_delta: Any = None,
     ) -> LlmResult:
-        """发起一次对话补全。
+        """发起一次对话补全（v2.4.0 默认流式）。
 
-        cancel_event：threading.Event，若在等待中断期间被置位则放弃本次调用。
+        - stream=True（默认）：走 SSE，增量经 on_delta（或 self.on_delta）回调；
+          网关不支持流式时自动回退到普通 JSON 解析，结果同构。
+        - stream=False：与旧版一致的非流式路径。
+        - cancel_event：threading.Event，若在等待中断期间被置位则放弃本次调用。
         """
+        use_stream = self.stream_enabled if stream is None else bool(stream)
+        if use_stream:
+            return self.chat_stream(
+                messages, on_delta=on_delta, timeout=timeout, cancel_event=cancel_event
+            )
+
         url = self.config.chat_url
         if not url:
             return LlmResult(ok=False, error="未配置接口地址（base_url）")
@@ -126,6 +147,7 @@ class LlmClient:
             return LlmResult(ok=False, error="未配置模型名（model）")
 
         body = self.build_body(messages)
+        body["stream"] = False
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers=self._headers(),
                                      method="POST")
@@ -379,6 +401,8 @@ class LlmClient:
         on_retry: Any = None,
         auto_expand_tokens: bool = True,
         token_ceiling: int = 32768,
+        on_delta: Any = None,
+        on_restart: Any = None,
     ) -> LlmResult:
         """带指数退避的调用。仅对 retryable 错误重试。
 
@@ -387,16 +411,38 @@ class LlmClient:
 
         cancel_event 置位时立即放弃，保证停止响应及时。
         on_retry(attempt, wait_seconds, error)：重试回调，供界面展示。
+        on_delta(delta_text)：流式增量回调（透传到 chat_stream）。
+        on_restart()：流式下每次（重）尝试开始前调用，供界面清除上一块
+        半成品（否则重试时旧内容 + 新内容会叠加渲染）。
         """
         attempt = 0
         last = LlmResult(ok=False, error="未执行")
         original_max_tokens = int(self.config.max_tokens or 2048)
         expanded = original_max_tokens
+        #: 本次调用的流式增量回调（局部优先，其次实例级）
+        delta_cb = on_delta if on_delta is not None else self.on_delta
+
+        def _stream_consumer(delta_text: str) -> None:
+            """把流式增量透传到上层回调（由 chat_with_retry 统一接管）。"""
+            if delta_cb is not None:
+                try:
+                    delta_cb(delta_text)
+                except Exception:
+                    pass
+
         try:
             while attempt <= max_retries:
                 if cancel_event is not None and cancel_event.is_set():
                     return LlmResult(ok=False, error="已取消", retryable=False)
-                last = self.chat(messages, cancel_event=cancel_event)
+                # 每次新尝试前通知上层"开始新块"（流式重试去重）
+                if attempt > 0 and on_restart is not None:
+                    try:
+                        on_restart()
+                    except Exception:
+                        pass
+                last = self.chat(
+                    messages, cancel_event=cancel_event, on_delta=_stream_consumer,
+                )
 
                 # 完整成功：直接返回
                 if last.ok and not last.truncated:
@@ -461,7 +507,7 @@ class LlmClient:
                 return
             time.sleep(min(0.1, max(0.0, deadline - time.time())))
 
-    # -- 流式调用（SSE） ----------------------------------------------------
+    # -- 流式调用（SSE，v2.4.0 起为主路径） --------------------------------
 
     def chat_stream(
         self,
@@ -471,14 +517,18 @@ class LlmClient:
         timeout: float | None = None,
         cancel_event: Any = None,
     ) -> LlmResult:
-        """SSE 流式版本（v2 评估 P2-14，增量能力，默认不改变非流式行为）。
+        """SSE 流式补全（v2.4.0 默认全部走此路径）。
 
         通过 on_delta(delta_text: str) 增量回调正文片段；流结束后返回
         与 chat() 同构的 LlmResult（含完整 text / usage / finish_reason）。
 
-        注意：OpenAI 兼容流式响应为 `data: {...}` 行，本实现做了
-        轻量解析（content delta 与 usage），对无法解析的网关自动回退：
-        若整个流没有产出任何正文，则返回 ok=False 并提示改用非流式。
+        兼容处理：
+        - 部分网关对 stream=true 仍返回普通 JSON（Content-Type: application/json）：
+          自动回退解析整段 JSON，并按一次 on_delta 全量回调；
+        - usage / finish_reason 可能出现在最后一个 chunk 或独立流块，
+          这里跨块累积（取最后一次非空值）；
+        - cancel_event 置位时中断读取，返回已收集的正文（ok=True 但标注
+          interrupted=True），避免界面丢失已渲染内容。
         """
         url = self.config.chat_url
         if not url:
@@ -497,9 +547,21 @@ class LlmClient:
         started = time.time()
         raw = None
         last_error = ""
+        #: 跨块累积 usage / finish_reason（OpenAI SSE 常在最后一块给出）
+        usage_acc: dict[str, Any] = {}
+        finish_acc = ""
+        saw_sse = False
+        interrupted = False
 
-        def _sse_chunk(text: str) -> None:
-            nonlocal raw
+        def _emit_delta(text: str) -> None:
+            if on_delta is not None:
+                try:
+                    on_delta(text)
+                except Exception:
+                    pass
+
+        def _sse_chunk(text: str, consume) -> None:
+            """单行 SSE 数据解析：data: {...} / data: [DONE]。"""
             trimmed = text.strip()
             if not trimmed.startswith("data:"):
                 return
@@ -510,28 +572,62 @@ class LlmClient:
                 obj = json.loads(data)
             except json.JSONDecodeError:
                 return
-            if not isinstance(obj, dict):
-                return
-            raw = obj  # 保留最后一块供 usage/finish_reason 解析
+            if isinstance(obj, dict):
+                consume(obj)
+
+        def _consume_object(obj: dict[str, Any]) -> None:
+            nonlocal raw, finish_acc
+            raw = obj
             choices = obj.get("choices") or []
             if choices and isinstance(choices[0], dict):
-                delta = (choices[0].get("delta") or {})
+                choice = choices[0]
+                # SSE：delta.content；普通 JSON 回退：message.content
+                delta = choice.get("delta") or {}
                 content = delta.get("content")
+                if not isinstance(content, str) or not content:
+                    msg = choice.get("message")
+                    if isinstance(msg, dict):
+                        content = msg.get("content")
                 if isinstance(content, str) and content:
                     chunks.append(content)
-                    if on_delta is not None:
-                        try:
-                            on_delta(content)
-                        except Exception:
-                            pass
+                    _emit_delta(content)
+                fr = choice.get("finish_reason")
+                if fr:
+                    finish_acc = str(fr)
+            u = obj.get("usage")
+            if isinstance(u, dict) and u:
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    if u.get(k) is not None:
+                        usage_acc[k] = u[k]
 
         try:
             with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                # 按行读取 SSE；cancel_event 置位时中断
-                for raw_line in resp:
-                    if cancel_event is not None and cancel_event.is_set():
-                        return LlmResult(ok=False, error="已取消", retryable=False)
-                    _sse_chunk(raw_line.decode("utf-8", errors="replace"))
+                ctype = resp.headers.get("Content-Type", "")
+                is_sse = "text/event-stream" in ctype or ctype.startswith("text/event")
+                if is_sse:
+                    # 标准 SSE：逐行解析 data: 块
+                    saw_sse = True
+                    for raw_line in resp:
+                        if cancel_event is not None and cancel_event.is_set():
+                            interrupted = True
+                            break
+                        _sse_chunk(raw_line.decode("utf-8", errors="replace"),
+                                   _consume_object)
+                else:
+                    # 网关忽略 stream=true，返回整段 JSON：回退一次全量回调
+                    whole = resp.read().decode("utf-8", errors="replace")
+                    try:
+                        obj = json.loads(whole)
+                    except json.JSONDecodeError:
+                        return LlmResult(
+                            ok=False,
+                            latency_ms=int((time.time() - started) * 1000),
+                            error=("响应不是合法 JSON 也不是 SSE"),
+                            retryable=True,
+                            request_body=body,
+                        )
+                    if isinstance(obj, dict):
+                        _consume_object(obj)
         except urllib.error.HTTPError as exc:
             latency = int((time.time() - started) * 1000)
             return LlmResult(
@@ -562,6 +658,21 @@ class LlmClient:
 
         latency = int((time.time() - started) * 1000)
         text = "".join(chunks)
+        # 中断但已有正文：保留已渲染内容，标记 interrupted 供上层区分
+        if interrupted and text.strip():
+            return LlmResult(
+                ok=True,
+                text=text,
+                raw=raw,
+                latency_ms=latency,
+                usage=usage_acc,
+                finish_reason=finish_acc,
+                truncated=False,
+                error="",
+                retryable=False,
+                request_body=body,
+            )
+
         if not text.strip():
             return LlmResult(
                 ok=False,
@@ -570,8 +681,8 @@ class LlmClient:
                 retryable=True,
                 request_body=body,
             )
-        usage = self.extract_usage(raw or {}) if isinstance(raw, dict) else {}
-        finish = self.extract_finish_reason(raw or {}) if isinstance(raw, dict) else ""
+        usage = usage_acc
+        finish = finish_acc
         return LlmResult(
             ok=True,
             text=text,

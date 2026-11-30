@@ -351,10 +351,14 @@ class Orchestrator:
                 )
             })
 
-        self.judicator.kickoff(
-            turn_index=0,
-            on_record=on_record,
-        )
+        self._bind_c_stream(0)
+        try:
+            self.judicator.kickoff(
+                turn_index=0,
+                on_record=on_record,
+            )
+        finally:
+            self._bind_c_stream(None)
 
     def _judge_if_due(self, turn_index: int) -> None:
         """按 judge_interval 调用评估方 C（失败不阻断）。
@@ -383,15 +387,37 @@ class Orchestrator:
             self._record_judge(record, messages, result, turn_index)
 
         self._judicator_thread = threading.Thread(
-            target=lambda: self.judicator.judge(
-                self.ctx.all_turns,
-                turn_index=turn_index,
-                on_record=on_record,
-            ),
+            target=lambda: self._run_c_judge(turn_index),
             name=f"judicator-c-turn{turn_index}",
             daemon=True,
         )
         self._judicator_thread.start()
+
+    def _bind_c_stream(self, turn_index: int | None) -> None:
+        """绑定/解绑 C 的流式回调（judicator 在子线程里调用，返回主线程安全）。"""
+        if turn_index is None:
+            self.judicator.on_delta = None
+            self.judicator.on_delta_restart = None
+            return
+        self.judicator.on_delta = lambda d: self._emit("stream_delta", {
+            "speaker": Speaker.C.value, "turn": turn_index, "delta": d,
+        })
+        self.judicator.on_delta_restart = lambda: self._emit("stream_restart", {
+            "speaker": Speaker.C.value, "turn": turn_index,
+            "model": self.config.speaker_c.model,
+        })
+
+    def _run_c_judge(self, turn_index: int) -> None:
+        """在子线程内执行 C 评估（流式回调绑定/解绑在调用前后）。"""
+        self._bind_c_stream(turn_index)
+        try:
+            self.judicator.judge(
+                self.ctx.all_turns,
+                turn_index=turn_index,
+                on_record=lambda r, m, res: self._record_judge(r, m, res, turn_index),
+            )
+        finally:
+            self._bind_c_stream(None)
 
     def _run_one_turn(self, turn_index: int) -> None:
         """执行一轮：A 提问 → B 回答 →（按需）C 评估。"""
@@ -654,11 +680,29 @@ class Orchestrator:
                 "level": "warning",
             })
 
+        def _on_delta(delta_text: str) -> None:
+            """流式增量 → 界面实时渲染（v2.4.0 全量流式）。"""
+            self._emit("stream_delta", {
+                "speaker": speaker.value,
+                "turn": turn_index,
+                "delta": delta_text,
+            })
+
+        def _on_restart() -> None:
+            """流式重试时通知界面清空上一块半成品。"""
+            self._emit("stream_restart", {
+                "speaker": speaker.value,
+                "turn": turn_index,
+                "model": cfg.model,
+            })
+
         result = client.chat_with_retry(
             messages,
             max_retries=max(0, int(self.config.max_retries)),
             cancel_event=self._immediate_event,
             on_retry=_on_retry,
+            on_delta=_on_delta,
+            on_restart=_on_restart,
         )
 
         usage = dict(result.usage or {})
@@ -805,10 +849,18 @@ class Orchestrator:
         finally:
             self.ctx.set_memory_budget_chars(saved_budget)
         seq = self.journal.next_seq()
+
+        def _fb_delta(delta_text: str) -> None:
+            self._emit("stream_delta", {
+                "speaker": Speaker.B.value, "turn": turn_index,
+                "delta": delta_text, "fallback": True,
+            })
+
         result = client.chat_with_retry(
             messages,
             max_retries=1,  # 降级只重试一次，避免再次长时间等待
             cancel_event=self._immediate_event,
+            on_delta=_fb_delta,
         )
 
         # 降级调用同样完整留痕（模型名标记 auto-fallback）
