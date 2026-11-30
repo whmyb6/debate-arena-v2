@@ -29,7 +29,6 @@ class ConversationContext:
 
     def __init__(self, window_turns: int = 30) -> None:
         self._lock = threading.RLock()
-        self.window_turns = max(1, int(window_turns))
         #: 全量历史（永不裁剪），用于日志与统计
         self._turns: list[Turn] = []
         #: 用户设定的开场议题
@@ -52,12 +51,25 @@ class ConversationContext:
         self._c_reminder: str = ""
         #: 运行模式（对抗辩论 / 头脑风暴）
         self.mode: DebateMode = DebateMode.DEBATE
+        #: 增量字符数缓存（v2 评估 P1-9）：与本轮失败状态对齐，
+        #: 使 budgeted_slice 的预算裁剪从 O(k²) 降为 O(k)。
+        self._chars_cache: list[tuple[int, int]] = []  # (chars, failed_flag)
+
+    def _turn_chars(self, turn: Turn) -> int:
+        return len(turn.question or "") + len(turn.answer or "")
 
     # -- 写入 --------------------------------------------------------------
 
     def append_turn(self, turn: Turn) -> None:
         with self._lock:
             self._turns.append(turn)
+            self._chars_cache.append((self._turn_chars(turn), turn.failed))
+
+    def _refresh_chars_cache(self) -> None:
+        """与 _turns 失步时重建（防御：外部直接改 turn.failed 等场景）。"""
+        self._chars_cache = [
+            (self._turn_chars(t), t.failed) for t in self._turns
+        ]
 
     def set_topic(self, topic: str) -> None:
         with self._lock:
@@ -81,11 +93,15 @@ class ConversationContext:
         with self._lock:
             self.c_anchor_enabled = bool(enabled)
 
+    @property
+    def window_turns(self) -> int:
+        """窗口大小只读视图（v2 评估 P2-10：唯一真源为 _window_turns）。"""
+        return self._window_turns
+
     def update_window_turns(self, window_turns: int) -> int:
         with self._lock:
             val = max(1, int(window_turns))
             self._window_turns = val
-            self.window_turns = val
             return val
 
     def set_context_budget(self, budget_chars: int) -> None:
@@ -124,20 +140,40 @@ class ConversationContext:
 
         v2 改进：预算不足时先裁掉"失败轮"（无用占用），
         仍超限才从远向近丢弃整轮。单轮超长内容不会被截断成半句。
+        v2 评估 P1-9：字符计数走增量缓存，预算裁剪整体 O(k)（窗口大小），
+        不再在 while 循环里对剩余列表反复全量求和（原 O(k²)）。
         """
         with self._lock:
             turns = self.window_turns_slice()
             if self.context_budget_chars <= 0:
                 return turns
             budget = int(self.context_budget_chars)
-            # 第一步：剔除失败轮（它们不该占预算）
-            effective = [t for t in turns if not t.failed]
-            if self._turns_chars(effective) <= budget:
-                return effective
-            # 第二步：从远向近丢弃最旧轮
-            while len(effective) > 1 and self._turns_chars(effective) > budget:
-                effective = effective[1:]
-            return effective
+            n = len(turns)
+            base = len(self._turns) - n  # turns[0] 在 _turns 中的下标
+
+            # 缓存与 _turns 失步（长度不符）时重建
+            if len(self._chars_cache) != len(self._turns):
+                self._refresh_chars_cache()
+
+            # 单遍过滤失败轮，同时累计有效字符数
+            pairs: list[tuple[Turn, int, int]] = []  # (turn, chars, cache_index)
+            total = 0
+            for i, t in enumerate(turns):
+                chars, failed = self._chars_cache[base + i]
+                if failed or t.failed:
+                    continue
+                pairs.append((t, chars, base + i))
+                total += chars
+            if total <= budget or len(pairs) <= 1:
+                return [t for t, _, _ in pairs]
+            # 第二步：从远向近丢弃最旧轮（单遍前缀抠除）
+            drop = 0
+            for _, chars, _ in pairs:
+                total -= chars
+                drop += 1
+                if total <= budget or drop >= len(pairs) - 1:
+                    break
+            return [t for t, _, _ in pairs[drop:]]
 
     @staticmethod
     def _turns_chars(turns: list[Turn]) -> int:

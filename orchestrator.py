@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from config import LOG_DIR
+from config import LOG_DIR, save_config
 from context import ConversationContext
 from journal import Journal, create_session_dir
 from judicator import Judicator
@@ -78,6 +78,13 @@ class Orchestrator:
 
         self.client_a = LlmClient(config.speaker_a)
         self.client_b = LlmClient(config.speaker_b)
+        #: 客户端字典（v2 评估 P2-16）：_invoke 统一走字典取值，
+        #: 新增角色 D 只需在 __init__ 注册一行，无需改 _invoke 分支。
+        #: client_a / client_b 保留为兼容属性（测试会直接替换）。
+        self._clients: dict[Speaker, LlmClient] = {
+            Speaker.A: self.client_a,
+            Speaker.B: self.client_b,
+        }
         self.judicator = Judicator(
             config,
             self.memory,
@@ -86,7 +93,16 @@ class Orchestrator:
 
         self.session_id = new_session_id()
         self.session_dir = create_session_dir(self.log_root, self.session_id)
-        self.journal = Journal(self.session_dir, config)
+        try:
+            self.journal = Journal(self.session_dir, config)
+        except OSError as exc:
+            # 日志目录/文件创建失败（磁盘满、权限不足等）——
+            # v2 评估 P0-3：把底层 I/O 错误翻译为可读信息后上抛，
+            # 由 GUI 层提示用户，而不是让原始回溯裸奔。
+            raise OSError(
+                f"无法在日志目录创建会话文件（{self.session_dir}）：{exc}\n"
+                "请检查磁盘空间与目录写权限后重试。"
+            ) from exc
 
         self._state = RunState.IDLE
         self._state_lock = threading.Lock()
@@ -96,6 +112,8 @@ class Orchestrator:
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
         self._judgement_count = 0
+        #: 上一轮异步启动的 C 评估线程（P2-15：B/C 并行）
+        self._judicator_thread: threading.Thread | None = None
 
     # -- 状态 --------------------------------------------------------------
 
@@ -169,6 +187,7 @@ class Orchestrator:
         self.config.window_turns = value
         self.journal.log_event("config_hot_updated", field="window_turns", value=value)
         self._emit("log", {"message": f"滑动窗口已热更新为 {value} 轮（运行中生效）"})
+        self._persist_config()
         return value
 
     def update_context_budget(self, budget_chars: int) -> None:
@@ -177,6 +196,7 @@ class Orchestrator:
         self.journal.log_event("config_hot_updated", field="context_budget_chars",
                                value=budget_chars)
         self._emit("log", {"message": f"上下文预算已热更新为 {budget_chars} 字符"})
+        self._persist_config()
 
     def update_anchor_interval(self, interval: int) -> None:
         self.ctx.set_anchor_interval(interval)
@@ -184,6 +204,7 @@ class Orchestrator:
         self.journal.log_event("config_hot_updated", field="anchor_interval",
                                value=interval)
         self._emit("log", {"message": f"回锚间隔已热更新为每 {interval} 轮"})
+        self._persist_config()
 
     def update_summary_interval(self, interval: int) -> None:
         self.ctx.set_summary_interval(interval)
@@ -191,6 +212,7 @@ class Orchestrator:
         self.journal.log_event("config_hot_updated", field="summary_interval",
                                value=interval)
         self._emit("log", {"message": f"摘要间隔已热更新为每 {interval} 轮"})
+        self._persist_config()
 
     def update_judge_interval(self, interval: int) -> None:
         """运行中热更新评估间隔（0 关闭 C）。"""
@@ -198,6 +220,15 @@ class Orchestrator:
         self.journal.log_event("config_hot_updated", field="judge_interval",
                                value=interval)
         self._emit("log", {"message": f"评估间隔已热更新为每 {interval} 轮"})
+        self._persist_config()
+
+    def _persist_config(self) -> None:
+        """参数热更新后同步落盘（v2 评估 P2-11），重启后保留运行期调整；
+        失败不阻断主流程。"""
+        try:
+            save_config(self.config, include_secrets=False)
+        except Exception:
+            pass
 
     @property
     def is_running(self) -> bool:
@@ -238,6 +269,10 @@ class Orchestrator:
         turn_index = 0
         try:
             while not self._stop_event.is_set():
+                # C 评估线程收敛检查（P2-15）：上一轮异步 C 若仍在跑，
+                # 等它结束再做本轮（避免评估基于不完整快照，且线程不堆积）。
+                if self._judicator_thread is not None:
+                    self._judicator_thread.join(timeout=0.05)
                 if not self._wait_if_paused():
                     break
                 turn_index += 1
@@ -265,6 +300,10 @@ class Orchestrator:
             return
 
         self._emit("stats", self.stats.snapshot())
+        # 会话结束前收敛最后一批异步 C 评估线程（P2-15）
+        if self._judicator_thread is not None:
+            self._judicator_thread.join(timeout=15.0)
+            self._judicator_thread = None
         self.journal.log_event("session_end", turns=turn_index)
         # 长期记忆审计快照
         try:
@@ -316,11 +355,15 @@ class Orchestrator:
         )
 
     def _judge_if_due(self, turn_index: int) -> None:
-        """按 judge_interval 调用评估方 C（失败不阻断）。"""
+        """按 judge_interval 调用评估方 C（失败不阻断）。
+
+        P2-15：C 评估改为异步线程执行（与下一轮 A 的模型调用并行），
+        每轮开头（_run_loop）会收敛上一轮线程，线程数恒 ≤1。
+        """
         ji = int(self.config.judge_interval or 0)
-        if ji <= 0:
-            return
-        if turn_index % ji != 0:
+        if ji <= 0 or turn_index % ji != 0:
+            # 本轮不评估：清掉"上一轮线程"引用，避免 _run_loop 误 join
+            self._judicator_thread = None
             return
 
         self._emit("calling", {"speaker": "C", "turn": turn_index,
@@ -337,11 +380,16 @@ class Orchestrator:
         def on_record(record: JudgeRecord, messages, result) -> None:
             self._record_judge(record, messages, result, turn_index)
 
-        self.judicator.judge(
-            self.ctx.all_turns,
-            turn_index=turn_index,
-            on_record=on_record,
+        self._judicator_thread = threading.Thread(
+            target=lambda: self.judicator.judge(
+                self.ctx.all_turns,
+                turn_index=turn_index,
+                on_record=on_record,
+            ),
+            name=f"judicator-c-turn{turn_index}",
+            daemon=True,
         )
+        self._judicator_thread.start()
 
     def _run_one_turn(self, turn_index: int) -> None:
         """执行一轮：A 提问 → B 回答 →（按需）C 评估。"""
@@ -537,10 +585,22 @@ class Orchestrator:
 
     # -- 单次调用 ----------------------------------------------------------
 
+    def _resolve_client(self, speaker: Speaker) -> LlmClient:
+        """取指定说话人的客户端。
+
+        v2 评估 P2-16：优先读字典；若字典里的实例与被测试/外部替换的
+        client_a/client_b 属性不一致（对象被整体替换），则同步字典。
+        """
+        client = self._clients.get(speaker)
+        attr = self.client_a if speaker is Speaker.A else self.client_b
+        if client is None or client is not attr:
+            self._clients[speaker] = attr
+        return self._clients[speaker]
+
     def _invoke(self, speaker: Speaker, turn_index: int) -> str | None:
         """构造提示词 → 留痕 → 调用 → 返回正文。空正文按失败重试一次。"""
         cfg = self.config.get_speaker(speaker)
-        client = self.client_a if speaker is Speaker.A else self.client_b
+        client = self._resolve_client(speaker)
 
         force_anchor = False
         if speaker is Speaker.A and self.config.anchor_interval > 0:
@@ -707,4 +767,8 @@ class Orchestrator:
             if self._stop_event.is_set():
                 break
             self._run_one_turn(i)
+        # 收敛异步 C 评估线程，保证同步语义（测试/脚本可立即读 stats）
+        if self._judicator_thread is not None:
+            self._judicator_thread.join(timeout=30.0)
+            self._judicator_thread = None
         self._set_state(RunState.STOPPED)

@@ -461,6 +461,128 @@ class LlmClient:
                 return
             time.sleep(min(0.1, max(0.0, deadline - time.time())))
 
+    # -- 流式调用（SSE） ----------------------------------------------------
+
+    def chat_stream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        on_delta: Any = None,
+        timeout: float | None = None,
+        cancel_event: Any = None,
+    ) -> LlmResult:
+        """SSE 流式版本（v2 评估 P2-14，增量能力，默认不改变非流式行为）。
+
+        通过 on_delta(delta_text: str) 增量回调正文片段；流结束后返回
+        与 chat() 同构的 LlmResult（含完整 text / usage / finish_reason）。
+
+        注意：OpenAI 兼容流式响应为 `data: {...}` 行，本实现做了
+        轻量解析（content delta 与 usage），对无法解析的网关自动回退：
+        若整个流没有产出任何正文，则返回 ok=False 并提示改用非流式。
+        """
+        url = self.config.chat_url
+        if not url:
+            return LlmResult(ok=False, error="未配置接口地址（base_url）")
+        if not (self.config.model or "").strip():
+            return LlmResult(ok=False, error="未配置模型名（model）")
+
+        body = self.build_body(messages)
+        body["stream"] = True
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers=self._headers(),
+                                     method="POST")
+        eff_timeout = float(timeout or self.config.timeout or 120.0)
+
+        chunks: list[str] = []
+        started = time.time()
+        raw = None
+        last_error = ""
+
+        def _sse_chunk(text: str) -> None:
+            nonlocal raw
+            trimmed = text.strip()
+            if not trimmed.startswith("data:"):
+                return
+            data = trimmed[5:].strip()
+            if data == "[DONE]":
+                return
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(obj, dict):
+                return
+            raw = obj  # 保留最后一块供 usage/finish_reason 解析
+            choices = obj.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = (choices[0].get("delta") or {})
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    chunks.append(content)
+                    if on_delta is not None:
+                        try:
+                            on_delta(content)
+                        except Exception:
+                            pass
+
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                # 按行读取 SSE；cancel_event 置位时中断
+                for raw_line in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return LlmResult(ok=False, error="已取消", retryable=False)
+                    _sse_chunk(raw_line.decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            latency = int((time.time() - started) * 1000)
+            return LlmResult(
+                ok=False,
+                latency_ms=latency,
+                error=f"HTTP {exc.code}: {self._read_http_error(exc)}",
+                retryable=(exc.code == 429 or 500 <= exc.code < 600),
+                request_body=body,
+            )
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+            latency = int((time.time() - started) * 1000)
+            return LlmResult(
+                ok=False,
+                latency_ms=latency,
+                error=f"连接失败: {exc}",
+                retryable=True,
+                request_body=body,
+            )
+        except Exception as exc:  # 兜底
+            latency = int((time.time() - started) * 1000)
+            return LlmResult(
+                ok=False,
+                latency_ms=latency,
+                error=f"流式读取异常: {exc}",
+                retryable=False,
+                request_body=body,
+            )
+
+        latency = int((time.time() - started) * 1000)
+        text = "".join(chunks)
+        if not text.strip():
+            return LlmResult(
+                ok=False,
+                latency_ms=latency,
+                error=last_error or "流式响应未产生正文（网关可能不支持 stream）",
+                retryable=True,
+                request_body=body,
+            )
+        usage = self.extract_usage(raw or {}) if isinstance(raw, dict) else {}
+        finish = self.extract_finish_reason(raw or {}) if isinstance(raw, dict) else ""
+        return LlmResult(
+            ok=True,
+            text=text,
+            raw=raw,
+            latency_ms=latency,
+            usage=usage,
+            finish_reason=finish,
+            retryable=False,
+            request_body=body,
+        )
+
     # -- 连接测试 ----------------------------------------------------------
 
     def test_connection(self, timeout: float = 20.0) -> LlmResult:

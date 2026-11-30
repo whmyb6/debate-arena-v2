@@ -254,7 +254,9 @@ class MainWindow(QMainWindow):
         self._load_config_into_ui()
 
         self.timer = QTimer(self)
-        self.timer.setInterval(1000)
+        # 统计轮询节流（v2 评估 P1-8）：每轮事件推送 stats 已是实时通道，
+        # 这里仅作兜底刷新，从 1s 放宽到 2s 减少无谓重绘。
+        self.timer.setInterval(2000)
         self.timer.timeout.connect(self._refresh_stats)
         self.timer.start()
 
@@ -616,10 +618,16 @@ class MainWindow(QMainWindow):
         self.lbl_estimate.setText("")
 
         from orchestrator import Orchestrator
-        self.orchestrator = Orchestrator(
-            cfg,
-            on_event=lambda t, p: self.bridge.event.emit(t, p),
-        )
+        try:
+            self.orchestrator = Orchestrator(
+                cfg,
+                on_event=lambda t, p: self.bridge.event.emit(t, p),
+            )
+        except OSError as exc:
+            self.orchestrator = None
+            QMessageBox.critical(self, "启动失败", str(exc))
+            self._set_running_state(RunState.IDLE)
+            return
         self.orchestrator.start()
 
         self.lbl_logdir.setText(f"日志：{self.orchestrator.session_dir}")

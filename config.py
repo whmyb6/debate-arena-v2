@@ -131,20 +131,35 @@ def save_secrets(config: SessionConfig) -> bool:
 
 
 def load_secrets() -> dict[str, str]:
+    """读取三方真实密钥。
+
+    安全约定（v2 评估 P0-4）：密钥文件损坏（DPAPI 解密失败且伪混淆回退也失败，
+    或内容不是合法 JSON）时**不再静默返回空**——打印警告并附恢复建议，
+    避免用户误以为"从未保存过密钥"而重复录入，或带上一个残缺的 key 上线。
+    """
     if not SECRETS_PATH.exists():
         return {}
     try:
         blob = SECRETS_PATH.read_bytes()
-    except OSError:
+    except OSError as exc:
+        print(f"[警告] 读取密钥文件失败（{SECRETS_PATH}）：{exc}")
         return {}
     plain = _dpapi_unprotect(blob)
     if plain is None:
         plain = _fallback_deobfuscate(blob)
     if not plain:
+        print(
+            f"[警告] 密钥文件（{SECRETS_PATH}）无法解密，可能已损坏或被篡改。\n"
+            "       请在界面重新填写三方 API Key 并再次「保存配置」以修复。"
+        )
         return {}
     try:
         data = json.loads(plain)
     except json.JSONDecodeError:
+        print(
+            f"[警告] 密钥文件（{SECRETS_PATH}）内容损坏（非法 JSON），"
+            "已忽略损坏内容。请重新保存配置以覆盖。"
+        )
         return {}
     if not isinstance(data, dict):
         return {}

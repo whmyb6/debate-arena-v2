@@ -35,6 +35,7 @@ class Journal:
         self.session_dir = Path(session_dir)
         self.prompts_dir = self.session_dir / "prompts"
         self.events_path = self.session_dir / "events.jsonl"
+        self.prompts_jsonl_path = self.session_dir / "prompts.jsonl"
         self.transcript_path = self.session_dir / "transcript.md"
         self.session_path = self.session_dir / "session.json"
         self.mode = config.mode
@@ -43,6 +44,8 @@ class Journal:
         self._seq = 0
         self._secrets: list[str] = self._collect_secrets(config)
 
+        # 目录/文件创建失败（权限、磁盘满等）不静默：抛给上层做友好提示，
+        # 避免后续所有写盘操作收到难以理解的原始 OSError。
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.prompts_dir.mkdir(parents=True, exist_ok=True)
         self._write_session_snapshot(config)
@@ -51,11 +54,21 @@ class Journal:
     # -- 初始化 ------------------------------------------------------------
 
     def _collect_secrets(self, config: SessionConfig) -> list[str]:
+        """收集需要脱敏的敏感串：三方 api_key + extra_headers 中的值。
+
+        防止网关自定头部（如 X-Api-Key）以明文形式进入日志。
+        """
         out: list[str] = []
         for cfg in (config.speaker_a, config.speaker_b, config.speaker_c):
             key = (cfg.api_key or "").strip()
             if len(key) >= 8:
                 out.append(key)
+            for k, v in (cfg.extra_headers or {}).items():
+                val = str(v or "").strip()
+                if val and len(val) >= 8 and k.lower() not in {
+                    "user-agent", "content-type", "accept", "x-request-id",
+                }:
+                    out.append(val)
         return out
 
     def _scrub(self, text: str) -> str:
@@ -112,21 +125,44 @@ class Journal:
             return self._seq
 
     def log_call(self, record: LlmCallRecord) -> None:
-        """记录一次模型调用的全量留痕。"""
+        """记录一次模型调用的全量留痕。
+
+        存储优化（v2 评估 P1-5/P1-6）：
+        - 完整提示词 + 原始响应（response_raw）写入单个 prompts.jsonl 分档
+          （每个调用一行 JSONL），替代"每调用一个小 txt 文件"的小文件风暴；
+        - events.jsonl 的 llm_call 事件不再内嵌 response_raw 大文本，
+          只保留轻量字段（prompt_messages / response_text / usage / 等），
+          并把原始响应标记为「存于 prompts.jsonl 的 seq=N」。
+        原始信息完全没有丢：完整提示词与原始响应仍按 seq 可查。
+        """
         seq = record.seq
         speaker = record.speaker
-        prompt_file = self.prompts_dir / f"{seq:04d}_{speaker}_prompt.txt"
-        header = [
-            f"# seq={seq} turn={record.turn} speaker={speaker}",
-            f"# time={record.timestamp}",
-            f"# endpoint={record.endpoint}",
-            f"# model={record.model}",
-            f"# params={json.dumps(record.params, ensure_ascii=False)}",
-            "",
-        ]
-        body = self._scrub(record.prompt_full_text)
-        prompt_file.write_text("\n".join(header) + body, encoding="utf-8")
 
+        # --- prompts.jsonl：完整提示词 + 原始响应（审查级留痕） ---
+        prompt_blob = {
+            "seq": seq,
+            "turn": record.turn,
+            "speaker": speaker,
+            "timestamp": record.timestamp,
+            "params": record.params,
+            "prompt_messages": [
+                {
+                    "role": m.get("role"),
+                    "content": self._scrub(str(m.get("content", ""))),
+                }
+                for m in record.prompt_messages
+            ],
+        }
+        if record.response_raw is not None:
+            prompt_blob["response_raw"] = self._scrub(
+                json.dumps(record.response_raw, ensure_ascii=False)
+            )
+        line = json.dumps(prompt_blob, ensure_ascii=False)
+        with self._lock:
+            with self.prompts_jsonl_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+        # --- events.jsonl：轻量事件（不再带 response_raw 全量） ---
         event = {
             "type": "llm_call",
             "seq": seq,
@@ -140,7 +176,7 @@ class Journal:
                 {"role": m.get("role"), "content": self._scrub(str(m.get("content", "")))}
                 for m in record.prompt_messages
             ],
-            "prompt_file": prompt_file.name,
+            "prompt_file": f"prompts.jsonl#{seq}",
             "response_text": self._scrub(record.response_text),
             "latency_ms": record.latency_ms,
             "usage": record.usage,
@@ -148,8 +184,9 @@ class Journal:
             "error": self._scrub(record.error),
         }
         if record.response_raw is not None:
-            event["response_raw"] = self._scrub(
-                json.dumps(record.response_raw, ensure_ascii=False)[:20000]
+            event["response_raw_saved"] = True
+            event["response_raw_bytes"] = len(
+                json.dumps(record.response_raw, ensure_ascii=False)
             )
 
         self._append_event(event)
@@ -290,7 +327,16 @@ class Journal:
         return target
 
     def prompt_file_count(self) -> int:
-        return len(list(self.prompts_dir.glob("*_prompt.txt")))
+        """已留痕的提示词条数（prompts.jsonl 行数，含历史的 prompts/ 分档）。"""
+        count = 0
+        if self.prompts_jsonl_path.exists():
+            try:
+                for _ in self.prompts_jsonl_path.open(encoding="utf-8"):
+                    count += 1
+            except OSError:
+                pass
+        count += len(list(self.prompts_dir.glob("*_prompt.txt")))
+        return count
 
     def events(self) -> list[dict[str, Any]]:
         if not self.events_path.exists():

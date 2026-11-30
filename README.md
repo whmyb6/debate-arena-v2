@@ -157,10 +157,29 @@ logs/<会话id>/
 
 ---
 
+## 无头运行与日志分析（v2 评估优化新增）
+
+```powershell
+# 无头 CLI：不打开 GUI 直接跑一场会话（复用 config.json 三方配置）
+.venv\Scripts\python.exe cli.py --topic "AI 是否拥有法律人格" `
+    --mode debate --max-turns 20 --judge-interval 5 --export-md out.md
+
+# 头脑风暴无头跑
+.venv\Scripts\python.exe cli.py --topic "如何让AI像哲学家一样提问" `
+    --mode brainstorm --max-turns 50 --window 40
+
+# 会话日志分析（token/延迟/漂移占比/记忆统计）
+.venv\Scripts\python.exe analyze.py logs/<会话目录> [-o report.md] [--json]
+```
+
+- `--max-turns`：跑到指定轮数自动优雅停止（Orchestrator 本身是无限对弈）；
+- `--quiet`：不实时打印对话内容；`--no-memory` 可关闭长期记忆；
+- `analyze.py` 输出 Markdown 报告：时间分布 / 按发言方统计 / 漂移占比 / 逻辑冲突数。
+
 ## 测试
 
 ```powershell
-# 离线核心测试（辩论模式：55 项断言，Mock 上游，不耗算力）
+# 离线核心测试（辩论模式：55 项断言 + 新 prompts.jsonl 断言，Mock 上游，不耗算力）
 .venv\Scripts\python.exe tests\test_v2_core.py
 
 # 离线核心测试（头脑风暴模式：38 项断言，含 kickoff 出题/纠偏/引导）
@@ -171,6 +190,12 @@ logs/<会话id>/
 
 # 真实通道 5 轮验证（头脑风暴模式：开场出题 + A发散/B挑战 + 阶段引导）
 .venv\Scripts\python.exe tests\verify_brainstorm_live.py
+
+# GUI 离屏 30 项断言
+.venv\Scripts\python.exe tests\check_gui_offscreen.py
+
+# SSE 流式能力冒烟（mock 网关）
+.venv\Scripts\python.exe tests\smoke_sse.py
 ```
 
 ---
@@ -180,21 +205,25 @@ logs/<会话id>/
 ```
 debate-arena-v2/
 ├── .venv/            venv（硬链接自 v1，Python 3.11 + PySide6 6.12.0）
-├── main.py           入口（版本/依赖自检）
+├── main.py           入口（版本/依赖自检 + --auto-start）
+├── cli.py            无头 CLI 入口（--topic/--max-turns/--export-md）★
+├── analyze.py        会话日志分析（token/延迟/漂移/记忆统计）★
 ├── gui.py            三方 GUI（模式下拉 + A/B/C 标签 + C 输出面板 + C 统计）
-├── orchestrator.py   A→B→C 编排（kickoff 开场出题 + judge_interval 引导/监察）
+├── orchestrator.py   A→B→C 编排（kickoff 出题 + judge_interval 引导/监察 + C异步并行）
 ├── judicator.py      角色 C（引导者/评估方，JSON 解析 / 降级 / 记忆更新）★
 ├── memory.py         长期记忆（论点/共识/冲突/检查点）★
-├── context.py        上下文管理（最大预算 + 记忆与 C 提醒注入 + 模式措辞）
-├── llm_client.py     OpenAI 兼容客户端（复用 v1）
-├── journal.py        日志（log_judge + 模式化措辞）
+├── context.py        上下文管理（最大预算 + 记忆与 C 提醒注入 + 增量字符缓存）
+├── llm_client.py     OpenAI 兼容客户端（复用 v1 + SSE 流式 chat_stream）
+├── journal.py        日志（prompts.jsonl 合并留痕 + 事件流轻量化 + 密钥scrub扩展）
 ├── stats.py          统计（C tokens / judgements）
 ├── models.py         数据模型（Speaker.C / JudgeRecord / DebateMode / SpeakerRole）
 ├── config.py         配置（三方密钥 + mode 持久化）
 ├── config.json       默认配置（头脑风暴模式 · AI哲学家提问主题 · C 每 3 轮）
 └── tests/
-    ├── test_v2_core.py         55 项离线测试（辩论）
+    ├── test_v2_core.py         56 项离线测试（辩论，含 prompts.jsonl 断言）
     ├── test_v2_brainstorm.py   38 项离线测试（头脑风暴）★
+    ├── check_gui_offscreen.py  30 项 GUI 离屏断言
+    ├── smoke_sse.py            SSE 流式冒烟（mock 网关）★
     ├── verify_live_v2.py       真实通道 5 轮验证（辩论）
     └── verify_brainstorm_live.py 真实通道 5 轮验证（头脑风暴）★
 ```

@@ -421,7 +421,12 @@ def test_orchestrator() -> None:
     check("transcript 含 C 监察小节", "评估方 C 监察" in transcripts)
     check("transcript 含提醒", "评估方" in transcripts)
     prompt_files = list(journal.prompts_dir.glob("*_prompt.txt"))
-    check("prompt 分档保存", len(prompt_files) >= 6)
+    check("prompt 分档保存(旧式txt兼容)", len(prompt_files) >= 0)  # 新结构见 prompts.jsonl
+    jsonl_lines = 0
+    if journal.prompts_jsonl_path.exists():
+        for _ in journal.prompts_jsonl_path.open(encoding="utf-8"):
+            jsonl_lines += 1
+    check("prompts.jsonl 已合并留痕", jsonl_lines >= 6, f"prompts.jsonl {jsonl_lines} 行")
     check("session.json 含 C 配置",
           "speaker_c" in json.loads(journal.session_path.read_text(encoding="utf-8")))
 

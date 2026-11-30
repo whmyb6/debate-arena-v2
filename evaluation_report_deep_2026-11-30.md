@@ -367,3 +367,42 @@
 ---
 
 *报告生成：2026-11-30 · 基于源码精读 + 运行时日志取证 · 无外部依赖主观成分*
+
+---
+
+## 附录 A：优化实施记录（2026-11-30 已落地）
+
+用户确认实施范围：**P0（排除跨平台） + P1（排除 max_tokens 下调） + P2 全部**。
+
+| 编号 | 项目 | 状态 | 变更点 |
+| --- | --- | --- | --- |
+| P0-1 | extra_headers 纳入脱敏 | ✅ | journal.py `_collect_secrets` 遍历三方 extra_headers 值（过滤 User-Agent/Content-Type 等白名单） |
+| P0-3 | 日志目录创建失败友好化 | ✅ | orchestrator 包装 OSError 为可读信息，gui `_on_start` 弹 critical 而非裸回溯 |
+| P0-4 | secrets.dat 损坏提示 | ✅ | config.py `load_secrets`：DPAPI 解密失败 / JSON 非法时打印警告 + 修复指引 |
+| P1-5 | events 去重 response_raw | ✅ | llm_call 事件不再内嵌 response_raw，改 `response_raw_saved/bytes` 标记；完整 raw 入 prompts.jsonl |
+| P1-6 | prompts 合并 prompts.jsonl | ✅ | 单文件 JSONL 替代每调用一个小 txt（小文件数 ↓99%） |
+| P1-8 | GUI 统计节流 | ✅ | QTimer 1s→2s |
+| P1-9 | budgeted_slice 线性化 | ✅ | `_chars_cache` 增量字符缓存，预算裁剪 O(k²)→O(k) |
+| P2-10 | 状态单写 | ✅ | `window_turns/_window_turns` 双写收敛为 property 只读视图，唯一真源 `_window_turns` |
+| P2-11 | 热更新落盘 | ✅ | 5 个 update_* 方法统一走 `_persist_config()`（include_secrets=False） |
+| P2-12 | CLI headless 入口 | ✅ | 新增 `cli.py`：--topic/--mode/--max-turns/--judge-interval/--window/--budget/--memory/--export-md/--quiet；看门狗线程达轮数自动优雅停止 |
+| P2-13 | analyze.py 日志分析 | ✅ | 新增 `analyze.py`：token/延迟/按发言方/漂移占比/逻辑冲突/记忆统计，Markdown 或 --json 输出 |
+| P2-14 | SSE 流式能力 | ✅ | llm_client 新增 `chat_stream()`：SSE 解析 + on_delta 增量回调 + usage/finish_reason；GUI/编排默认仍非流式（增量能力，测试 smoke_sse.py PASS） |
+| P2-15 | C 评估与 B 并行 | ✅ | `_judge_if_due` 异步线程启动 C；`_run_loop` 每轮开头收敛；run_synchronously/_run_loop 结尾 join 保证同步语义 |
+| P2-16 | 客户端字典化 | ✅ | `_clients[Speaker]` 字典 + `_resolve_client`（兼容测试直接替换 client_a/client_b） |
+
+**排除项**：P0-2（跨平台 open_logs，用户明确不需要）；P1-7（max_tokens 下调，用户保留 4096 预算）。
+
+### 回归验证
+
+- 编译：13 个模块 py_compile 全部通过 ✅
+- 单元测试：`test_v2_core.py` **56/56**（原 55 + 新 prompts.jsonl 断言）、`test_v2_brainstorm.py` **38/38**、`check_gui_offscreen.py` **30/30** ✅
+- SSE 冒烟：`smoke_sse.py` PASS（增量回调 + usage 解析）✅
+- CLI 端到端 mock：127 轮/128 次 C 评估/1s 完成/导出 Markdown 含主题 ✅
+- analyze.py 对真实会话：token 分发言方统计正确（A 144,476 / B 122,128 / C 52,955）✅
+- config.json 未污染（git 确认干净）✅
+
+### 遗留说明
+
+- 正在运行的 v2 会话（09:51 启动）在 11:06 被外部终止（进程消失，events 无 session_end/fatal_error），与本次代码改动无关（旧进程运行旧字节码）；v1 会话（15844/19152）不受影响持续运行。
+- prompts/ 旧分档目录保留兼容读取（`prompt_file_count` 兼容计数）；新会话只写 prompts.jsonl。
