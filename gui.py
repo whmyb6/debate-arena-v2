@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -494,6 +495,17 @@ class MainWindow(QMainWindow):
         self._history_md_c: list[str] = []    # 已定稿的 C 判定 Markdown 片段
         self._stream_txt: dict[str, str] = {} # speaker -> 流式中累积文本
         self._stream_order: list[str] = []    # 流式片段出现顺序（A/B 交错保持）
+        #: 流式节流渲染定时器（v2.4.2 防闪动）：SSE 高频 chunk 合并为 ~50ms 批量重渲染
+        self._render_timer_t = QTimer(self)
+        self._render_timer_t.setSingleShot(True)
+        self._render_timer_t.setInterval(50)
+        self._render_timer_t.timeout.connect(self._render_transcript)
+        self._render_timer_j = QTimer(self)
+        self._render_timer_j.setSingleShot(True)
+        self._render_timer_j.setInterval(50)
+        self._render_timer_j.timeout.connect(self._render_judge)
+        #: 是否正在流式渲染（用于渲染期间冻结视口防闪烁）
+        self._render_frozen = False
 
         self.bridge = QtBridge()
         self.bridge.event.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
@@ -562,6 +574,8 @@ class MainWindow(QMainWindow):
 
         self.transcript = QTextBrowser()
         self.transcript.setOpenExternalLinks(False)
+        self.transcript.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.transcript.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, False)
         self.transcript.document().setDefaultStyleSheet(MD_STYLE_SHEET)
         fnt = QFont("Microsoft YaHei UI", 10)
         self.transcript.setFont(fnt)
@@ -578,6 +592,8 @@ class MainWindow(QMainWindow):
         jv.setContentsMargins(6, 8, 6, 6)
         self.judge_view = QTextBrowser()
         self.judge_view.setOpenExternalLinks(False)
+        self.judge_view.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.judge_view.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, False)
         self.judge_view.document().setDefaultStyleSheet(MD_STYLE_SHEET_C)
         self.judge_view.setFont(fnt)
         self.judge_view.setMinimumHeight(150)
@@ -879,6 +895,8 @@ class MainWindow(QMainWindow):
         self._history_md_c.clear()
         self._stream_txt.clear()
         self._stream_order.clear()
+        self._render_timer_t.stop()
+        self._render_timer_j.stop()
 
     # -- 事件处理（主线程）------------------------------------------------
 
@@ -892,6 +910,10 @@ class MainWindow(QMainWindow):
         seg = self._fmt_message(speaker, turn, text)
         self._history_md.append(seg)
         self._stream_txt.pop(speaker, None)
+        if speaker == Speaker.C.value:
+            self._render_timer_j.stop()
+        else:
+            self._render_timer_t.stop()
         self._render_transcript()
 
     @staticmethod
@@ -901,10 +923,10 @@ class MainWindow(QMainWindow):
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     def _fmt_message(self, speaker: str, turn: int, text: str, ts: str | None = None) -> str:
-        """A/B 消息 → Markdown 片段（彩色角色名 + 第 N 轮 + 日期时间 + 正文）。
+        """A/B 消息 → Markdown 片段（彩色角色名 + 第 N 轮 + 日期时间 + 浅色正文）。
 
         头部用角色专属亮色（A 蓝 / B 绿），时间戳用不同亮色突出；
-        正文不包裹 span，保证 Markdown 结构完整解析。
+        正文文字套角色浅亮色（A 浅蓝 / B 浅绿），块级 Markdown 结构保留解析。
         """
         mode = self._current_mode
         if speaker == Speaker.A.value:
@@ -914,7 +936,9 @@ class MainWindow(QMainWindow):
         else:
             name, color, ts_color = SpeakerRole.label(Speaker.C, mode) + " C", "#e0a84c", "#e8c078"
         ts = ts or self._now()
-        body = (text or "").strip() or "（空）"
+        # 正文文字亮色：A 浅蓝 / B 浅绿 / C 金色
+        body_color = {"A": "#8ecbff", "B": "#9ce7b5"}.get(speaker, "#e8c078")
+        body = self._colorize_body(text, body_color)
         return (
             f'<span style="color:{color}; font-weight:700;">{name}</span>'
             f'<span style="color:{ts_color}; font-size:11px;">　🕐 {ts}</span>'
@@ -926,7 +950,7 @@ class MainWindow(QMainWindow):
                 f'{self._esc(text)}</span>')
 
     def _apply_full_render(self, widget: QTextBrowser, markdown: str, streaming: bool = False) -> None:
-        """全量 setMarkdown 重渲染 + 滚动定位。
+        """全量 setMarkdown 重渲染 + 滚动定位（渲染期间冻结视口防闪烁）。
 
         - 流式输出过程中（streaming=True）：滚动条**自动定位到底部**，
           保证新内容实时可见（用户无需手动滚动）；
@@ -936,12 +960,21 @@ class MainWindow(QMainWindow):
         sb = widget.verticalScrollBar()
         maxv = sb.maximum()
         ratio = (sb.value() / maxv) if maxv > 0 else 1.0
+        frozen = False
+        if streaming and not self._render_frozen:
+            widget.setUpdatesEnabled(False)
+            self._render_frozen = True
+            frozen = True
         widget.setMarkdown(markdown or "")
         if streaming or self.chk_autoscroll.isChecked():
             sb.setValue(sb.maximum())
         else:
             nv = int(sb.maximum() * ratio) if sb.maximum() > 0 else 0
             sb.setValue(nv)
+        if frozen:
+            widget.setUpdatesEnabled(True)
+            widget.viewport().update()
+            self._render_frozen = False
 
     def _render_transcript(self) -> None:
         """全量重渲染主对话区（A/B 消息 + 流式中文本）。
@@ -965,10 +998,12 @@ class MainWindow(QMainWindow):
             name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff", "#7db3ff"
         else:
             name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a", "#8ce3a8"
+        body_color = {"A": "#8ecbff", "B": "#9ce7b5"}.get(speaker, "#9ce7b5")
         return (
             f'<span style="color:{color}; font-weight:700;">{name}</span>'
             f'<span style="color:{ts_color}; font-size:11px;">　🕐 {self._now()}</span>'
-            f'<span style="color:#6b7686;">　流式输出中…</span>\n\n{text or ""}'
+            f'<span style="color:#6b7686;">　流式输出中…</span>\n\n'
+            f'{self._colorize_body(text, body_color)}'
         )
 
     def _render_judge(self) -> None:
@@ -992,6 +1027,7 @@ class MainWindow(QMainWindow):
         seg = self._fmt_judge(payload)
         self._history_md_c.append(seg)
         self._stream_txt.pop(Speaker.C.value, None)
+        self._render_timer_j.stop()
         self._render_judge()
 
     def _fmt_judge(self, payload: dict) -> str:
@@ -1039,6 +1075,12 @@ class MainWindow(QMainWindow):
         return f"> {md_body.replace(chr(10), chr(10) + '> ')}" if md_body else "> （无详细内容）"
 
     def _on_stream_delta(self, payload: dict) -> None:
+        """流式增量：累积文本后**节流合并**渲染（v2.4.2 防闪动）。
+
+        SSE 高频 chunk 到达时只累积文本 + 标记脏，由 50ms 单发定时器
+        批量触发一次全量重渲染，避免每个 chunk 都销毁/重建 document
+        导致的闪烁。落定后的消息仍走 _append_message 立即渲染。
+        """
         speaker = str(payload.get("speaker", "A"))
         delta = str(payload.get("delta", ""))
         old = self._stream_txt.get(speaker, "")
@@ -1046,17 +1088,21 @@ class MainWindow(QMainWindow):
         if speaker not in self._stream_order:
             self._stream_order.append(speaker)
         if speaker == Speaker.C.value:
-            self._render_judge()
+            if not self._render_timer_j.isActive():
+                self._render_timer_j.start()
         else:
-            self._render_transcript()
+            if not self._render_timer_t.isActive():
+                self._render_timer_t.start()
 
     def _on_stream_restart(self, payload: dict) -> None:
         """流式重试：清空上一段半成品，重新开始。"""
         speaker = str(payload.get("speaker", "A"))
         self._stream_txt.pop(speaker, None)
         if speaker == Speaker.C.value:
+            self._render_timer_j.stop()
             self._render_judge()
         else:
+            self._render_timer_t.stop()
             self._render_transcript()
         self.status.showMessage(f"{speaker} 正在重新生成（重试）…")
 
@@ -1068,6 +1114,59 @@ class MainWindow(QMainWindow):
             .replace("<", "&lt;")
             .replace(">", "&gt;")
         )
+
+    #: 行首块级 Markdown 语法（标题/列表/引用/表格/代码块）——整段保持裸文本交给引擎解析
+    _BLOCK_RE = re.compile(r"^[ \t]*(#{1,6} |[-*+>]|\d+\. |```|~{3,}| {4})")
+    #: 内联 Markdown 语法标记（**加粗** / *斜体* / `代码` / [链接](url) / ![图](url) / <del>）
+    _INLINE_RE = re.compile(
+        r"(\*\*[^*]+\*\*|\*[^*\n]+|~~[^~\n]+~~|`[^`\n]+`|\[[^\]\n]+\]\([^)\n]+\)|!\[[^\]\n]+\]\([^)\n]+\))"
+    )
+
+    def _colorize_body(self, text: str, color: str) -> str:
+        """正文着色：不破坏 Markdown 结构的前提下让正文文字带上角色亮色。
+
+        - 块级语法段（标题/列表/引用/表格/代码块）保持裸文本，交给 setMarkdown 解析；
+        - 纯文字/内联格式段手工转 HTML（**加粗**→<b>、`代码`→<code>、换行→<br>），
+          整段套角色浅色 span —— 实测 setMarkdown 中 span 包裹段落内换行会折叠，
+          因此行内换行先转 <br>。
+        """
+        body = (text or "").strip() or "（空）"
+        out_parts = []
+        for para in body.split("\n\n"):
+            p = para.strip()
+            if not p:
+                out_parts.append("")
+                continue
+            # 块级语法段：裸保留
+            if self._BLOCK_RE.match(p) or "```" in p:
+                out_parts.append(p)
+                continue
+            # 纯文本/内联段：手工内联渲染 + 整段浅色
+            html = []
+            pos = 0
+            for m in self._INLINE_RE.finditer(p):
+                html.append(self._esc(p[pos:m.start()]))
+                tok = m.group(0)
+                if tok.startswith("**") and tok.endswith("**"):
+                    html.append(f"<b>{self._esc(tok[2:-2])}</b>")
+                elif tok.startswith("*") and tok.endswith("*"):
+                    html.append(f"<i>{self._esc(tok[1:-1])}</i>")
+                elif tok.startswith("~~"):
+                    html.append(f"<s>{self._esc(tok[2:-2])}</s>")
+                elif tok.startswith("`"):
+                    html.append(f"<code>{self._esc(tok[1:-1])}</code>")
+                else:  # 链接/图片
+                    m2 = re.match(r"!?\[([^\]\n]*)\]\(([^)\n]+)\)", tok)
+                    if m2:
+                        url = m2.group(2)
+                        html.append(f'<a href="{self._esc(url)}">{self._esc(m2.group(1)) or self._esc(url)}</a>')
+                    else:
+                        html.append(self._esc(tok))
+                pos = m.end()
+            html.append(self._esc(p[pos:]))
+            inner = "".join(html).replace("\n", "<br>")
+            out_parts.append(f'<span style="color:{color};">{inner}</span>')
+        return "\n\n".join(out_parts)
 
     def _on_event(self, event_type: str, payload: dict) -> None:
         if event_type == "message":

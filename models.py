@@ -245,6 +245,8 @@ class SessionConfig:
     max_retries: int = 3
     #: 连续失败多少轮后自动暂停（空转保护，非长度限制）
     stall_pause_threshold: int = 5
+    #: 自动暂停后每 N 秒检测一次后端链接，恢复后自动继续（0 = 不自动恢复）
+    auto_recover_seconds: float = 180.0
     #: 是否保存原始响应全文到日志
     log_raw_response: bool = True
     #: 是否把长期记忆注入 A/B 的上下文（默认开）
@@ -272,6 +274,7 @@ class SessionConfig:
             "stop_mode": self.stop_mode.value,
             "max_retries": self.max_retries,
             "stall_pause_threshold": self.stall_pause_threshold,
+            "auto_recover_seconds": self.auto_recover_seconds,
             "log_raw_response": self.log_raw_response,
             "memory_enabled": self.memory_enabled,
             "memory_budget_chars": self.memory_budget_chars,
@@ -307,6 +310,9 @@ class SessionConfig:
         cfg.max_retries = int(data.get("max_retries", cfg.max_retries))
         cfg.stall_pause_threshold = int(
             data.get("stall_pause_threshold", cfg.stall_pause_threshold)
+        )
+        cfg.auto_recover_seconds = float(
+            data.get("auto_recover_seconds", cfg.auto_recover_seconds)
         )
         cfg.log_raw_response = bool(data.get("log_raw_response", True))
         cfg.memory_enabled = bool(data.get("memory_enabled", True))

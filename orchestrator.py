@@ -114,6 +114,11 @@ class Orchestrator:
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
         self._judgement_count = 0
+        #: 是否为"连续失败自动暂停"（True）而非用户手动暂停（False）。
+        #: 仅自动暂停才启用"每隔 N 秒检测链接、恢复后自动继续"。
+        self._auto_pause = False
+        #: 自动暂停后的链接检测时间戳（用于每隔 auto_recover_seconds 探测一次）
+        self._recover_check_at = 0.0
         #: 上一轮异步启动的 C 评估线程（P2-15：B/C 并行）
         self._judicator_thread: threading.Thread | None = None
 
@@ -149,6 +154,8 @@ class Orchestrator:
         self._immediate_event.clear()
         self._pause_event.clear()
         self._consecutive_failures = 0
+        self._auto_pause = False
+        self._recover_check_at = 0.0
         self.stats.start()
         self._thread = threading.Thread(
             target=self._run_loop, name="debate-orchestrator-v2", daemon=True
@@ -170,6 +177,7 @@ class Orchestrator:
 
     def pause(self) -> None:
         if self.state is RunState.RUNNING:
+            self._auto_pause = False  # 用户手动暂停 → 不自动恢复
             self._pause_event.set()
             self.stats.mark_paused()
             self._set_state(RunState.PAUSED)
@@ -177,6 +185,7 @@ class Orchestrator:
 
     def resume(self) -> None:
         if self.state is RunState.PAUSED:
+            self._auto_pause = False  # 用户手动恢复 → 关闭自动恢复标记
             self._pause_event.clear()
             self.stats.mark_resumed()
             self._set_state(RunState.RUNNING)
@@ -288,10 +297,14 @@ class Orchestrator:
                     self._emit("log", {
                         "message": (
                             f"连续失败 {self._consecutive_failures} 轮，已自动暂停。"
-                            "请检查模型配置或网络后手动继续。"
+                            "将每隔 3 分钟检测链接，恢复后自动继续。"
                         ),
                         "level": "warning",
                     })
+                    self._auto_pause = True
+                    self._recover_check_at = time.time() + float(
+                        self.config.auto_recover_seconds or 180.0
+                    )
                     self._pause_event.set()
                     self.stats.mark_paused()
                     self._set_state(RunState.PAUSED)
@@ -325,11 +338,46 @@ class Orchestrator:
         })
 
     def _wait_if_paused(self) -> bool:
+        """暂停时阻塞等待；若为自动暂停，则每隔 auto_recover_seconds 检测链接，
+        恢复后自动 continue（自动继续运行）。返回 False 表示应结束会话。"""
         while self._pause_event.is_set():
             if self._stop_event.is_set():
                 return False
+            # 自动暂停：按间隔检测后端链接，恢复即自动继续
+            if self._auto_pause and self.config.auto_recover_seconds > 0:
+                now = time.time()
+                if now >= self._recover_check_at:
+                    self._recover_check_at = now + float(
+                        self.config.auto_recover_seconds
+                    )
+                    if self._probe_backend_available():
+                        self._auto_pause = False
+                        self._pause_event.clear()
+                        self._consecutive_failures = 0
+                        self.stats.mark_resumed()
+                        self._set_state(RunState.RUNNING)
+                        self.journal.log_event("auto_recovered")
+                        self._emit("log", {
+                            "message": "后端链接已恢复，自动继续对话。",
+                        })
+                        return not self._stop_event.is_set()
             time.sleep(0.1)
         return not self._stop_event.is_set()
+
+    def _probe_backend_available(self) -> bool:
+        """探测主通道（A 的 base_url）是否可用：用于自动暂停后的恢复判定。
+
+        仅做一次轻量 test_connection，超时取 10s；任一通道返回 ok 即视为恢复。
+        """
+        for client in (self.client_a, self.client_b, self.judicator.client):
+            try:
+                if hasattr(client, "test_connection"):
+                    r = client.test_connection(timeout=10.0)
+                    if r.ok:
+                        return True
+            except Exception:
+                continue
+        return False
 
     # -- 单轮流程 ----------------------------------------------------------
 

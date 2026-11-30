@@ -505,6 +505,81 @@ class _MockClient:
         return self.chat([ChatMessage(role="user", content="OK")])
 
 
+# --------------------------------------------------------------------------
+# 5.5 自动暂停恢复（v2.4.2：暂停后每 N 秒检测链接，恢复自动继续）
+# --------------------------------------------------------------------------
+
+def test_auto_recover() -> None:
+    print("[5.5] 自动暂停后链接恢复 → 自动继续")
+    from orchestrator import Orchestrator
+    from models import RunState
+
+    cfg = make_config(judge_interval=5, window_turns=30, max_retries=1,
+                      auto_recover_seconds=0.1)  # 100ms 即可触发探测
+    handler = MockHandler()
+    opener = urllib.request.build_opener(handler)
+    events: list[tuple[str, dict]] = []
+
+    def on_event(t: str, p: dict) -> None:
+        events.append((t, p))
+
+    with patch("urllib.request.urlopen", opener.open):
+        orch = Orchestrator(cfg, on_event=on_event, log_root=ROOT / "_test_logs_v2")
+        orch.client_a = _MockClient("mock-a", handler)
+        orch.client_b = _MockClient("mock-b", handler)
+        orch.judicator.client = _MockClient("mock-c", handler)
+
+        # 模拟自动暂停：连续失败达到阈值（由 run_loop 设置 _auto_pause=True）
+        orch._auto_pause = True
+        orch._recover_check_at = time.time()  # 立即探测
+        orch._pause_event.set()
+        orch._set_state(RunState.PAUSED)
+        orch.stats.mark_paused()
+
+        # _probe_backend_available 用 mock 客户端：连通 → 自动恢复
+        ok = orch._wait_if_paused()
+        check("链接恢复后自动继续（返回 True）", ok is True)
+        check("自动恢复后清除暂停", not orch._pause_event.is_set())
+        check("自动恢复后 RUNNING", orch.state is RunState.RUNNING)
+        check("自动恢复后 _auto_pause 复位", orch._auto_pause is False)
+        check("日志记录 auto_recovered",
+              any(e.get("type") == "auto_recovered" for e in orch.journal.events()))
+        kinds = [t for t, _ in events]
+        check("发出恢复 log 事件", "log" in kinds)
+
+        # 手动暂停：不自动恢复
+        orch._pause_event.set()
+        orch._auto_pause = False          # 手动暂停标志
+        orch._recover_check_at = 0.0      # 即使到了检测时间也不探测
+        orch._set_state(RunState.PAUSED)
+        # 用短线程验证：手动暂停时 _wait_if_paused 阻塞不返回
+        import threading
+        result = {}
+        def waiter():
+            result["ret"] = orch._wait_if_paused()
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        time.sleep(0.35)                  # 超过 auto_recover_seconds 仍无探测
+        check("手动暂停不自动恢复（仍阻塞）", t.is_alive())
+        orch._pause_event.clear()         # 手动 resume
+        t.join(1.0)
+        check("手动恢复后返回", result.get("ret") is True or t.is_alive() is False)
+
+        # auto_recover_seconds=0：关闭自动恢复
+        orch._auto_pause = True
+        cfg.auto_recover_seconds = 0.0
+        orch._recover_check_at = 0.0
+        orch._pause_event.set()
+        orch._set_state(RunState.PAUSED)
+        result2 = {}
+        t2 = threading.Thread(target=lambda: result2.setdefault("ret", orch._wait_if_paused()), daemon=True)
+        t2.start()
+        time.sleep(0.25)
+        check("auto_recover_seconds=0 禁用自动恢复（阻塞）", t2.is_alive())
+        orch._pause_event.clear()
+        t2.join(1.0)
+
+
 def main() -> None:
     global PASS, FAIL
     test_models()
@@ -512,6 +587,7 @@ def main() -> None:
     test_context()
     test_judicator()
     test_orchestrator()
+    test_auto_recover()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1
 
