@@ -1,0 +1,471 @@
+"""长期记忆系统（v2 新增核心模块）。
+
+职责：为评估方 C 与对弈双方 A/B 提供跨窗口的长期记忆，解决 v1 中
+"窗口外内容被裁剪后，双方与监督者都只能看到最近几轮"导致的
+主题漂移无察觉、前后逻辑矛盾无追溯问题。
+
+记忆分层（全部线程安全，写入加锁）：
+1. arguments（论点库）：按角色 + 主题键记录核心论点及其演变，
+   例如 A 在某一分支上先后提出过哪些立场、是否有转折；
+2. consensus（共识点）：双方已明示/默认接受的共识（C 提炼）；
+3. conflicts（逻辑冲突）：C 发现的前后矛盾、偷换概念、循环论证等；
+4. checkpoints（检查点摘要）：周期性把窗口外对话压成滚动摘要（兜底）。
+
+对外两个视角：
+- memory_for_judge()   ：给 C 评估用 —— 全量记忆 + 结构化映射；
+- memory_for_speaker() ：给 A/B 注入上下文用 —— 按主题裁剪的最相关记忆，
+  附加 C 最近一次提醒（reminder），在每一轮都起到"拉回主线"的作用。
+
+用户要求"长期记忆能力、不用考虑 Token 用量、上下文使用到最大"：
+- 记忆按主题键聚合，查询时把全部相关记忆返回（不做硬裁剪），
+  由上层语境提示词明确区分优先级，避免信息丢失。
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+from models import Speaker, Turn
+
+
+# --------------------------------------------------------------------------
+# 记忆条目模型
+# --------------------------------------------------------------------------
+
+@dataclass
+class ArgumentEntry:
+    """一个角色在某主题键下的论点，含演变历史。"""
+
+    speaker: str                  # A / B
+    topic_key: str                # 主题键（如"法律人格定义"）
+    claim: str                    # 当前主张（最新版本）
+    history: list[dict[str, Any]] = field(default_factory=list)  # [{turn, claim, note}]
+    first_turn: int = 0
+    last_turn: int = 0
+    mentions: int = 0             # 出现次数（热力）
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "speaker": self.speaker,
+            "topic_key": self.topic_key,
+            "claim": self.claim,
+            "history": list(self.history),
+            "first_turn": self.first_turn,
+            "last_turn": self.last_turn,
+            "mentions": self.mentions,
+        }
+
+
+@dataclass
+class ConsensusEntry:
+    """一条双方共识。"""
+
+    topic_key: str
+    statement: str
+    turn: int
+    to_dict = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "topic_key": self.topic_key,
+            "statement": self.statement,
+            "turn": self.turn,
+        }
+
+
+@dataclass
+class ConflictEntry:
+    """一条逻辑冲突记录（C 发现）。"""
+
+    speaker: str
+    description: str
+    turn: int
+    severity: str = "medium"      # low / medium / high
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "speaker": self.speaker,
+            "description": self.description,
+            "turn": self.turn,
+            "severity": self.severity,
+        }
+
+
+@dataclass
+class Checkpoint:
+    """窗口外历史的滚动摘要。"""
+
+    block_idx: int
+    turn_range: str
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block_idx": self.block_idx,
+            "turn_range": self.turn_range,
+            "summary": self.summary,
+        }
+
+
+# --------------------------------------------------------------------------
+# 长期记忆
+# --------------------------------------------------------------------------
+
+class LongMemory:
+    """分层长期记忆。线程安全。"""
+
+    #: 主题键提取时忽略的停用词
+    _STOP = {
+        "是否", "应当", "应该", "一个", "什么", "如何", "可以", "我们",
+        "这个", "那个", "以及", "或者", "关于", "对于", "拥有", "享有",
+        "问题", "不是", "不能", "也是", "就是", "所谓", "认为", "因为",
+        "所以", "如果", "那么", "而言", "来说", "到底", "究竟", "根本",
+        "最终", "实际", "其实", "同时", "另外", "并且", "但是", "而是",
+        "进行", "通过", "根据", "按照", "作为", "成为", "存在", "属于",
+    }
+
+    def __init__(self, topic: str = "") -> None:
+        self._lock = threading.RLock()
+        self.topic = topic or ""
+        self._topic_keys: list[str] = self._extract_topic_keys(self.topic)
+        # speaker -> topic_key -> ArgumentEntry
+        self._arguments: dict[str, dict[str, ArgumentEntry]] = defaultdict(dict)
+        # topic_key -> [ConsensusEntry]
+        self._consensus: dict[str, list[ConsensusEntry]] = defaultdict(list)
+        # 全部冲突（按时间序）
+        self._conflicts: list[ConflictEntry] = []
+        # 检查点摘要块 {block_idx: Checkpoint}
+        self._checkpoints: dict[int, Checkpoint] = {}
+        # C 最近一次提醒（注入 A/B 上下文的"监查手记"）
+        self._last_reminder: str = ""
+        self._last_reminder_turn: int = 0
+
+    # -- 主题键 ------------------------------------------------------------
+
+    @classmethod
+    def _extract_topic_keys(cls, topic: str) -> list[str]:
+        """从辩题中提取主题键（2 字 bigram，去停用词、去子串重复）。"""
+        if not topic:
+            return []
+        text = topic.strip()
+        candidates: list[str] = []
+        for i in range(len(text) - 1):
+            word = text[i : i + 2]
+            if word in cls._STOP or not re.fullmatch(r"[\u4e00-\u9fa5]{2}", word):
+                continue
+            candidates.append(word)
+        freq: dict[str, int] = {}
+        for w in candidates:
+            freq[w] = freq.get(w, 0) + 1
+        seen: set[str] = set()
+        ranked: list[str] = []
+        for word, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0])):
+            if any(word in s for s in seen):
+                continue
+            seen.add(word)
+            ranked.append(word)
+        return ranked or [text[:6]]
+
+    @property
+    def topic_keys(self) -> list[str]:
+        with self._lock:
+            return list(self._topic_keys)
+
+    def register_topic_keys(self, keys: list[str]) -> None:
+        """C 提炼出新的主题键后追加（去重、限量）。"""
+        with self._lock:
+            for k in keys:
+                k = (k or "").strip()
+                if not k or len(k) < 2:
+                    continue
+                if k not in self._topic_keys:
+                    self._topic_keys.append(k)
+            self._topic_keys = self._topic_keys[:64]
+
+    # -- 论点记录 ----------------------------------------------------------
+
+    def record_argument(
+        self,
+        speaker: str,
+        claim: str,
+        turn: int,
+        topic_key: str | None = None,
+        *,
+        note: str = "",
+    ) -> None:
+        """记录/更新某角色的一条论点。
+
+        若 claim 与已存论点同名主题键下 20 字内不相似，则追加为新论点；
+        若相似则视为同一论点的重申（更新 last_turn / mentions）。
+        """
+        if not claim or not claim.strip():
+            return
+        with self._lock:
+            key = topic_key or self._match_topic_key(claim)
+            sp = speaker.strip().upper()
+            entry = self._arguments[sp].get(key)
+            claim_clean = claim.strip()
+            if entry is None:
+                entry = ArgumentEntry(
+                    speaker=sp, topic_key=key, claim=claim_clean,
+                    first_turn=turn, last_turn=turn, mentions=1,
+                )
+                self._arguments[sp][key] = entry
+                return
+            # 相似度判断：若旧主张是新主张的子串或编辑距离很小，视为重申
+            if self._similar(entry.claim, claim_clean):
+                entry.mentions += 1
+                entry.last_turn = turn
+                return
+            # 否则是演变：旧观点 → 新观点
+            entry.history.append({
+                "turn": turn,
+                "claim": claim_clean,
+                "note": note,
+            })
+            entry.claim = claim_clean
+            entry.last_turn = turn
+            entry.mentions += 1
+
+    @staticmethod
+    def _similar(a: str, b: str, window: int = 24) -> bool:
+        """粗略相似度：公共子串占比。"""
+        if not a or not b:
+            return False
+        short, long = (a, b) if len(a) <= len(b) else (b, a)
+        # 取短串的每 6 字片段，看是否命中长串
+        hits = 0
+        total = max(1, len(short) - 5)
+        for i in range(0, max(1, len(short) - 5), 6):
+            seg = short[i : i + 6]
+            if seg in long:
+                hits += 1
+        return hits / total >= 0.5
+
+    # -- 共识与冲突 --------------------------------------------------------
+
+    def add_consensus(self, statement: str, turn: int, topic_key: str | None = None) -> None:
+        if not statement or not statement.strip():
+            return
+        with self._lock:
+            key = topic_key or self._match_topic_key(statement)
+            self._consensus[key].append(
+                ConsensusEntry(topic_key=key, statement=statement.strip(), turn=turn)
+            )
+            # 每条共识只保留最近 20 条，防止无限膨胀
+            if len(self._consensus[key]) > 20:
+                self._consensus[key] = self._consensus[key][-20:]
+
+    def add_conflict(
+        self, speaker: str, description: str, turn: int, severity: str = "medium"
+    ) -> None:
+        if not description or not description.strip():
+            return
+        with self._lock:
+            self._conflicts.append(ConflictEntry(
+                speaker=speaker.strip().upper(),
+                description=description.strip(),
+                turn=turn,
+                severity=severity,
+            ))
+            if len(self._conflicts) > 200:
+                self._conflicts = self._conflicts[-200:]
+
+    # -- 检查点摘要 --------------------------------------------------------
+
+    def set_checkpoint(self, block_idx: int, turn_range: str, summary: str) -> None:
+        with self._lock:
+            self._checkpoints[block_idx] = Checkpoint(
+                block_idx=block_idx, turn_range=turn_range, summary=summary
+            )
+
+    # -- C 提醒 ------------------------------------------------------------
+
+    def set_reminder(self, reminder: str, turn: int) -> None:
+        with self._lock:
+            self._last_reminder = (reminder or "").strip()
+            self._last_reminder_turn = turn
+
+    @property
+    def last_reminder(self) -> str:
+        with self._lock:
+            return self._last_reminder
+
+    @property
+    def last_reminder_turn(self) -> int:
+        with self._lock:
+            return self._last_reminder_turn
+
+    # -- 查询 --------------------------------------------------------------
+
+    def _match_topic_key(self, text: str) -> str:
+        """把一段文本归入最匹配的主题键；无匹配则归入"综合"。"""
+        for key in self._topic_keys:
+            if key and (key in text or _overlap(key, text)):
+                return key
+        return "综合"
+
+    def get_arguments(self, speaker: str | None = None) -> list[ArgumentEntry]:
+        """返回按热力降序的全部/某人论点。"""
+        with self._lock:
+            args: list[ArgumentEntry] = []
+            for sp, tab in self._arguments.items():
+                if speaker is not None and sp != speaker.strip().upper():
+                    continue
+                args.extend(tab.values())
+            args.sort(key=lambda e: (-e.mentions, e.last_turn))
+            return args
+
+    def get_consensus(self, limit: int = 10) -> list[ConsensusEntry]:
+        with self._lock:
+            out: list[ConsensusEntry] = []
+            for lst in self._consensus.values():
+                out.extend(lst)
+            out.sort(key=lambda e: -e.turn)
+            return out[:limit]
+
+    def get_conflicts(self, limit: int = 12) -> list[ConflictEntry]:
+        with self._lock:
+            return list(self._conflicts[-limit:])
+
+    def get_checkpoints(self) -> list[Checkpoint]:
+        with self._lock:
+            return sorted(self._checkpoints.values(), key=lambda c: c.block_idx)
+
+    # -- 记忆视图（供提示词构造） ------------------------------------------
+
+    def memory_for_judge(self, recent_turns: list[dict[str, Any]], turn: int) -> str:
+        """给评估方 C 的完整记忆视图（不裁剪，最大上下文）。
+
+        recent_turns: 最近几轮的 {speaker, text} 列表。
+        """
+        with self._lock:
+            lines: list[str] = []
+            # 1) 检查点摘要（最远的历史）
+            cps = self.get_checkpoints()
+            if cps:
+                lines.append("【窗口外历史摘要（检查点）】")
+                for cp in cps:
+                    lines.append(f"- 第{cp.turn_range}轮：{cp.summary}")
+                lines.append("")
+            # 2) 双方论点演变
+            args = self.get_arguments()
+            if args:
+                lines.append("【双方论点库（按热度排序，含演变）】")
+                for a in args[:24]:
+                    tail = ""
+                    if a.history:
+                        rev = " → ".join(h["claim"][:40] for h in a.history[-3:])
+                        tail = f" | 演变: {rev}"
+                    lines.append(
+                        f"- {a.speaker}@{a.topic_key}（提及{a.mentions}次，"
+                        f"第{a.first_turn}-{a.last_turn}轮）：{a.claim[:120]}{tail}"
+                    )
+                lines.append("")
+            # 3) 共识
+            cons = self.get_consensus(8)
+            if cons:
+                lines.append("【双方共识点】")
+                for c in cons:
+                    lines.append(f"- 第{c.turn}轮：{c.statement[:100]}")
+                lines.append("")
+            # 4) 已知逻辑冲突（历史欠账）
+            conf = self.get_conflicts(10)
+            if conf:
+                lines.append("【历史逻辑冲突记录（此前已指出）】")
+                for c in conf:
+                    lines.append(f"- 第{c.turn}轮 {c.speaker}：{c.description[:100]}")
+                lines.append("")
+            return "\n".join(lines)
+
+    def memory_for_speaker(self, speaker: Speaker, turn: int) -> str:
+        """给 A/B 注入上下文的相关记忆 + C 最近提醒。
+
+        只挑选与当前话题相关的论点（避免 A/B 上下文被无关历史淹没），
+        但量级放宽 —— 用户要求上下文用满，因此保留最多 16 条论点。
+        """
+        with self._lock:
+            lines: list[str] = []
+            args = self.get_arguments(speaker.value)
+            if args:
+                lines.append(f"【{speaker.label}{speaker.value}的长期论点回溯】")
+                for a in args[:10]:
+                    lines.append(
+                        f"- 主题'{a.topic_key}'（第{a.first_turn}轮起的立场）：{a.claim[:100]}"
+                    )
+                lines.append("")
+            cons = self.get_consensus(5)
+            if cons:
+                lines.append("【已确立的共识（他方不应推翻）】")
+                for c in cons:
+                    lines.append(f"- 第{c.turn}轮：{c.statement[:80]}")
+                lines.append("")
+            cerr = self.get_conflicts(5)
+            if cerr:
+                lines.append("【评估方C指出的历史逻辑问题（避免重犯）】")
+                for c in cerr:
+                    lines.append(f"- 第{c.turn}轮 {c.speaker}：{c.description[:80]}")
+                lines.append("")
+            if self._last_reminder:
+                lines.append(
+                    f"【评估方C监查提醒（第{self._last_reminder_turn}轮）】"
+                    f"{self._last_reminder}"
+                )
+            return "\n".join(lines)
+
+    # -- 快照 --------------------------------------------------------------
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "arguments": sum(len(t) for t in self._arguments.values()),
+                "consensus": sum(len(v) for v in self._consensus.values()),
+                "conflicts": len(self._conflicts),
+                "checkpoints": len(self._checkpoints),
+            }
+
+    def export(self) -> dict[str, Any]:
+        """导出全量记忆（审计用）。"""
+        with self._lock:
+            return {
+                "topic": self.topic,
+                "topic_keys": list(self._topic_keys),
+                "arguments": [a.to_dict() for a in self.get_arguments()],
+                "consensus": [c.to_dict() for c in self.get_consensus(200)],
+                "conflicts": [c.to_dict() for c in self._conflicts],
+                "checkpoints": [c.to_dict() for c in self.get_checkpoints()],
+                "last_reminder": self._last_reminder,
+                "last_reminder_turn": self._last_reminder_turn,
+            }
+
+
+# --------------------------------------------------------------------------
+# 工具
+# --------------------------------------------------------------------------
+
+def _overlap(key: str, text: str) -> bool:
+    """判断主题键与文本是否有至少一个 2 字片段重叠。"""
+    if not key or not text:
+        return False
+    for i in range(max(1, len(key) - 1)):
+        seg = key[i : i + 2]
+        if seg and seg in text:
+            return True
+    return False
+
+
+def collect_recent_turns(turns: list[Turn], n: int = 6) -> list[dict[str, Any]]:
+    """把最近 n 轮 Turn 转成 {speaker, text} 序列（用于评估方）。"""
+    out: list[dict[str, Any]] = []
+    for t in turns[-n:]:
+        if t.failed:
+            continue
+        if t.question and t.question.strip():
+            out.append({"speaker": "A", "text": t.question.strip()})
+        if t.answer and t.answer.strip():
+            out.append({"speaker": "B", "text": t.answer.strip()})
+    return out

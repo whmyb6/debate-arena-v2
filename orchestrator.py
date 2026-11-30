@@ -1,0 +1,710 @@
+"""对话编排（v2）：A 提问 → B 回答 →（每 judge_interval 轮）C 评估。
+
+相对 v1 的增强：
+1. 每轮仍是 A → B 无限循环；每 judge_interval 轮在 B 回答完成后调用
+   评估方 C，对最近 6 轮做"离题判定 + 逻辑一致性分析 + 推理链评估"；
+2. C 的评估结果：
+   - 写入 logger（judge 事件 + transcript 小节）；
+   - 更新 LongMemory（论点/共识/冲突/主题键）；
+   - 把 reminder 注入 Context._c_reminder，下一轮 A/B 的指令中自动附带；
+   - verdict 为 drifting / severely_off 时，下一轮强制回锚（c_anchor_enabled）。
+3. C 调用失败绝不阻断主流程（降级为本地启发式判定）。
+4. 空内容修复：调用成功但正文为空时（如某些推理模型只返回 reasoning），
+   会如实记录并做重试，而不是把占位符写进对话历史。
+
+线程模型与 v1 一致：run() 在后台线程执行；所有对外通知经 on_event 回调发回。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from config import LOG_DIR
+from context import ConversationContext
+from journal import Journal, create_session_dir
+from judicator import Judicator
+from llm_client import LlmClient
+from memory import LongMemory
+from models import (
+    ChatMessage,
+    DebateMode,
+    DriftVerdict,
+    JudgeRecord,
+    LlmCallRecord,
+    RunState,
+    SessionConfig,
+    Speaker,
+    StopMode,
+    Turn,
+    new_session_id,
+)
+from stats import RunStats, estimate_tokens
+
+
+#: 事件回调签名：(event_type: str, payload: dict) -> None
+EventCallback = Callable[[str, dict[str, Any]], None]
+
+
+class Orchestrator:
+    """驱动 A/B 无限对弈 + C 定期监督。"""
+
+    def __init__(
+        self,
+        config: SessionConfig,
+        *,
+        on_event: EventCallback | None = None,
+        log_root: Path | None = None,
+    ) -> None:
+        self.config = config
+        self.on_event = on_event or (lambda *_: None)
+        self.log_root = Path(log_root or LOG_DIR)
+
+        self.ctx = ConversationContext(window_turns=config.window_turns)
+        self.ctx.set_context_budget(config.context_budget_chars)
+        self.ctx.set_anchor_interval(config.anchor_interval)
+        self.ctx.set_summary_interval(config.summary_interval)
+        self.ctx.set_c_anchor_enabled(config.c_anchor_enabled)
+        self.ctx.set_mode(config.mode)
+        self.stats = RunStats()
+
+        # 长期记忆（v2 核心）
+        self.memory = LongMemory(topic=config.topic)
+        self.ctx.set_memory(self.memory)
+        self.ctx.set_topic(config.topic)
+
+        self.client_a = LlmClient(config.speaker_a)
+        self.client_b = LlmClient(config.speaker_b)
+        self.judicator = Judicator(
+            config,
+            self.memory,
+            on_log=lambda **kw: self._emit("log", kw),
+        )
+
+        self.session_id = new_session_id()
+        self.session_dir = create_session_dir(self.log_root, self.session_id)
+        self.journal = Journal(self.session_dir, config)
+
+        self._state = RunState.IDLE
+        self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._immediate_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._consecutive_failures = 0
+        self._judgement_count = 0
+
+    # -- 状态 --------------------------------------------------------------
+
+    @property
+    def is_brainstorm(self) -> bool:
+        """是否为头脑风暴模式。"""
+        return self.config.mode is DebateMode.BRAINSTORM
+
+    @property
+    def state(self) -> RunState:
+        with self._state_lock:
+            return self._state
+
+    def _set_state(self, state: RunState) -> None:
+        with self._state_lock:
+            self._state = state
+        self._emit("state", {"state": state.value, "label": state.label})
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        try:
+            self.on_event(event_type, payload)
+        except Exception:
+            pass
+
+    # -- 控制 --------------------------------------------------------------
+
+    def start(self) -> bool:
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        self._stop_event.clear()
+        self._immediate_event.clear()
+        self._pause_event.clear()
+        self._consecutive_failures = 0
+        self.stats.start()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="debate-orchestrator-v2", daemon=True
+        )
+        self._thread.start()
+        return True
+
+    def stop(self, *, immediate: bool = False) -> None:
+        self._emit("log", {"message": f"收到停止指令（{'立即' if immediate else '优雅'}）"})
+        self.journal.log_event(
+            "stop_requested", mode="immediate" if immediate else "graceful"
+        )
+        self._stop_event.set()
+        if immediate:
+            self._immediate_event.set()
+        self._pause_event.clear()
+        if self._thread is None or not self._thread.is_alive():
+            self._set_state(RunState.STOPPED)
+
+    def pause(self) -> None:
+        if self.state is RunState.RUNNING:
+            self._pause_event.set()
+            self.stats.mark_paused()
+            self._set_state(RunState.PAUSED)
+            self.journal.log_event("paused")
+
+    def resume(self) -> None:
+        if self.state is RunState.PAUSED:
+            self._pause_event.clear()
+            self.stats.mark_resumed()
+            self._set_state(RunState.RUNNING)
+            self.journal.log_event("resumed")
+
+    # -- 运行中热更新 ------------------------------------------------------
+
+    def update_window_turns(self, window_turns: int) -> int:
+        value = self.ctx.update_window_turns(window_turns)
+        self.config.window_turns = value
+        self.journal.log_event("config_hot_updated", field="window_turns", value=value)
+        self._emit("log", {"message": f"滑动窗口已热更新为 {value} 轮（运行中生效）"})
+        return value
+
+    def update_context_budget(self, budget_chars: int) -> None:
+        self.ctx.set_context_budget(budget_chars)
+        self.config.context_budget_chars = budget_chars
+        self.journal.log_event("config_hot_updated", field="context_budget_chars",
+                               value=budget_chars)
+        self._emit("log", {"message": f"上下文预算已热更新为 {budget_chars} 字符"})
+
+    def update_anchor_interval(self, interval: int) -> None:
+        self.ctx.set_anchor_interval(interval)
+        self.config.anchor_interval = interval
+        self.journal.log_event("config_hot_updated", field="anchor_interval",
+                               value=interval)
+        self._emit("log", {"message": f"回锚间隔已热更新为每 {interval} 轮"})
+
+    def update_summary_interval(self, interval: int) -> None:
+        self.ctx.set_summary_interval(interval)
+        self.config.summary_interval = interval
+        self.journal.log_event("config_hot_updated", field="summary_interval",
+                               value=interval)
+        self._emit("log", {"message": f"摘要间隔已热更新为每 {interval} 轮"})
+
+    def update_judge_interval(self, interval: int) -> None:
+        """运行中热更新评估间隔（0 关闭 C）。"""
+        self.config.judge_interval = max(0, int(interval))
+        self.journal.log_event("config_hot_updated", field="judge_interval",
+                               value=interval)
+        self._emit("log", {"message": f"评估间隔已热更新为每 {interval} 轮"})
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def join(self, timeout: float = 3.0) -> bool:
+        if self._thread is None:
+            return True
+        self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
+
+    # -- 主循环 ------------------------------------------------------------
+
+    def _run_loop(self) -> None:
+        self._set_state(RunState.RUNNING)
+        self.journal.log_event(
+            "session_start",
+            topic=self.config.topic,
+            mode=self.config.mode.value,
+            speaker_a=self.client_a.describe(),
+            speaker_b=self.client_b.describe(),
+            speaker_c=self.judicator.client.describe(),
+            window_turns=self.config.window_turns,
+            judge_interval=self.config.judge_interval,
+            memory_enabled=self.config.memory_enabled,
+        )
+        self._emit("log", {
+            "message": (
+                f"会话开始（v2 增强版，{self.config.mode.label}模式），"
+                f"日志目录：{self.session_dir}"
+            )
+        })
+
+        # 头脑风暴模式：开场由 C 出题并给出引导框架
+        if self.is_brainstorm:
+            self._kickoff()
+
+        turn_index = 0
+        try:
+            while not self._stop_event.is_set():
+                if not self._wait_if_paused():
+                    break
+                turn_index += 1
+                self._run_one_turn(turn_index)
+
+                threshold = max(2, int(self.config.stall_pause_threshold or 5))
+                if self._consecutive_failures >= threshold:
+                    self.journal.log_event(
+                        "auto_paused", consecutive_failures=self._consecutive_failures
+                    )
+                    self._emit("log", {
+                        "message": (
+                            f"连续失败 {self._consecutive_failures} 轮，已自动暂停。"
+                            "请检查模型配置或网络后手动继续。"
+                        ),
+                        "level": "warning",
+                    })
+                    self._pause_event.set()
+                    self.stats.mark_paused()
+                    self._set_state(RunState.PAUSED)
+        except Exception as exc:
+            self.journal.log_event("fatal_error", error=str(exc))
+            self._emit("log", {"message": f"发生致命错误：{exc}", "level": "error"})
+            self._set_state(RunState.ERROR)
+            return
+
+        self._emit("stats", self.stats.snapshot())
+        self.journal.log_event("session_end", turns=turn_index)
+        # 长期记忆审计快照
+        try:
+            (self.session_dir / "memory.json").write_text(
+                json.dumps(self.memory.export(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        self._set_state(RunState.STOPPED)
+        self._emit("finished", {
+            "session_dir": str(self.session_dir),
+            "turns": turn_index,
+            "stats": self.stats.snapshot(),
+            "memory": self.memory.stats(),
+            "judgements": self._judgement_count,
+        })
+
+    def _wait_if_paused(self) -> bool:
+        while self._pause_event.is_set():
+            if self._stop_event.is_set():
+                return False
+            time.sleep(0.1)
+        return not self._stop_event.is_set()
+
+    # -- 单轮流程 ----------------------------------------------------------
+
+    def _kickoff(self) -> None:
+        """头脑风暴开场：C 出题并给出引导框架（会话第一轮前执行）。
+
+        结果与普通评估一样完整留痕，但只作为"开场引导"，不计数为正式监察。
+        """
+        self._emit("calling", {"speaker": "C", "turn": 0,
+                               "model": self.config.speaker_c.model, "purpose": "kickoff"})
+        self._emit("log", {"message": "头脑风暴开场：引导者 C 正在出题…"})
+
+        def on_record(record: JudgeRecord, messages, result) -> None:
+            self._record_judge(record, messages, result, 0)
+            self._emit("log", {
+                "message": (
+                    "引导者 C 已出题：" + "；".join(record.reasons)[:160]
+                    if record.reasons else "引导者 C 已发布开场任务"
+                )
+            })
+
+        self.judicator.kickoff(
+            turn_index=0,
+            on_record=on_record,
+        )
+
+    def _judge_if_due(self, turn_index: int) -> None:
+        """按 judge_interval 调用评估方 C（失败不阻断）。"""
+        ji = int(self.config.judge_interval or 0)
+        if ji <= 0:
+            return
+        if turn_index % ji != 0:
+            return
+
+        self._emit("calling", {"speaker": "C", "turn": turn_index,
+                               "model": self.config.speaker_c.model})
+        label = "引导者" if self.is_brainstorm else "评估方 C"
+        self._emit("log", {
+            "message": (
+                f"第 {turn_index} 轮结束，请{label}做阶段性引导/监察…"
+                if self.is_brainstorm
+                else f"第 {turn_index} 轮结束，调用评估方 C 监察…"
+            )
+        })
+
+        def on_record(record: JudgeRecord, messages, result) -> None:
+            self._record_judge(record, messages, result, turn_index)
+
+        self.judicator.judge(
+            self.ctx.all_turns,
+            turn_index=turn_index,
+            on_record=on_record,
+        )
+
+    def _run_one_turn(self, turn_index: int) -> None:
+        """执行一轮：A 提问 → B 回答 →（按需）C 评估。"""
+        turn = Turn(index=turn_index)
+        turn_start = time.time()
+
+        self.journal.log_turn_start(turn_index)
+
+        # ---- A 提问 / 发散 ----
+        q = self._invoke(Speaker.A, turn_index)
+        if self._stopped_before_continue() or q is None:
+            turn.failed = True
+            turn.error = "发散方调用失败或已停止" if self.is_brainstorm else "提问方调用失败或已停止"
+            self._consecutive_failures += 1
+            self.stats.record_turn(failed=True)
+            self.ctx.append_turn(turn)
+            self.journal.log_turn_end(turn)
+            self._emit("turn_done", {"turn": turn_index, "failed": True})
+            self._emit("stats", self.stats.snapshot())
+            return
+        turn.question = q
+        self._record_memory_argument(Speaker.A, q, turn_index)
+        self._emit("message", {
+            "speaker": Speaker.A.value, "role": "question",
+            "turn": turn_index, "text": q,
+        })
+
+        # ---- B 回答 / 挑战 ----
+        if self._stop_event.is_set():
+            turn.failed = True
+            turn.error = "用户停止：未继续请求挑战方" if self.is_brainstorm else "用户停止：未继续请求回答方"
+            self.stats.record_interrupted()
+            self.ctx.append_turn(turn)
+            self.journal.log_turn_end(turn, interrupted=True)
+            self._emit("turn_done", {"turn": turn_index, "failed": True,
+                                     "interrupted": True})
+            self._emit("stats", self.stats.snapshot())
+            return
+
+        a = self._invoke(Speaker.B, turn_index)
+        if not self._stopped_before_continue() and a is not None:
+            turn.answer = a
+            self._record_memory_argument(Speaker.B, a, turn_index)
+            self._emit("message", {
+                "speaker": Speaker.B.value, "role": "answer",
+                "turn": turn_index, "text": a,
+            })
+
+        # ---- 收尾判定 ----
+        ok = bool(turn.question) and bool(turn.answer)
+        if ok:
+            self._consecutive_failures = 0
+            self.stats.record_turn(failed=False)
+        else:
+            turn.failed = True
+            turn.error = turn.error or ("挑战方调用失败" if self.is_brainstorm else "回答方调用失败")
+            self._consecutive_failures += 1
+            self.stats.record_turn(failed=True)
+
+        self.ctx.append_turn(turn)
+        self.journal.log_turn_end(turn)
+        if self.config.summary_interval > 0:
+            self.ctx.maybe_summarize(
+                interval=self.config.summary_interval,
+                summarizer=self._summarizer_callable,
+            )
+
+        # C 评估（每 judge_interval 轮）
+        self._judge_if_due(turn_index)
+
+        self._emit("turn_done", {"turn": turn_index, "failed": turn.failed})
+        self._emit("stats", self.stats.snapshot())
+        self._emit("log", {
+            "message": f"第 {turn_index} 轮完成，耗时 {int(time.time() - turn_start)}s"
+        })
+
+    # -- C 评估留痕 --------------------------------------------------------
+
+    def _record_judge(self, record: JudgeRecord, messages, result, turn_index: int) -> None:
+        """把一次 C 评估完整留痕（llm_call + judge 事件 + transcript）。"""
+        self._judgement_count += 1
+        self.stats.record_judge()
+        usage = dict(result.usage or {}) if result is not None else {}
+        if not usage and result is not None and result.ok:
+            prompt_text = "\n".join(m.content for m in messages)
+            usage = {
+                "prompt_tokens": estimate_tokens(prompt_text),
+                "completion_tokens": estimate_tokens(record.reminder or record.chain_assessment),
+                "total_tokens": estimate_tokens(prompt_text)
+                + estimate_tokens(record.reminder or record.chain_assessment),
+                "estimated": True,
+            }
+        cfg = self.config.speaker_c
+        rec = LlmCallRecord(
+            seq=self.journal.next_seq(),
+            turn=turn_index,
+            speaker=Speaker.C.value,
+            endpoint=cfg.chat_url,
+            model=cfg.model,
+            params={
+                "purpose": "judge",
+                "temperature": cfg.temperature,
+                "max_tokens": cfg.max_tokens,
+                "timeout": cfg.timeout,
+                "stream": False,
+                "finish_reason": getattr(result, "finish_reason", "") if result else "",
+                "truncated": getattr(result, "truncated", False) if result else False,
+            },
+            prompt_messages=[m.to_dict() for m in messages],
+            response_text=record.reminder or getattr(result, "text", "") or "",
+            response_raw=getattr(result, "raw", None) if self.config.log_raw_response else None,
+            latency_ms=getattr(result, "latency_ms", 0) if result else 0,
+            usage=usage,
+            status=record.status,
+            error=record.error,
+        )
+        self.journal.log_call(rec)
+        self.stats.record_call(
+            "c",
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            estimated=bool(usage.get("estimated")),
+            failed=record.status != "ok",
+        )
+
+        verdict = record.verdict
+        verdict_label = DriftVerdict(verdict).label if verdict in {
+            v.value for v in DriftVerdict
+        } else verdict
+        self.journal.log_judge(record)
+
+        # C 判定结果影响下一轮：
+        #  - 只要 C 给了提醒，就注入下一轮 A/B 的指令
+        if record.reminder:
+            self.ctx.set_c_reminder(record.reminder)
+        #  - 严重离题时强制回锚
+        if verdict in (DriftVerdict.DRIFTING.value, DriftVerdict.SEVERELY_OFF.value):
+            who = "引导者" if self.is_brainstorm else "评估方 C"
+            self.journal.log_event(
+                "c_drift_verdict", turn=turn_index, verdict=verdict,
+                reasons=record.reasons,
+            )
+            self._emit("log", {
+                "message": (
+                    f"{who}判定第 {turn_index} 轮附近对话"
+                    f"「{verdict_label}」：{('；'.join(record.reasons))[:120]}"
+                ),
+                "level": "warning",
+            })
+
+        self._emit("judge", {
+            "turn": turn_index,
+            "verdict": verdict,
+            "verdict_label": verdict_label,
+            "reasons": record.reasons,
+            "logic_conflicts": record.logic_conflicts,
+            "chain_assessment": record.chain_assessment,
+            "reminder": record.reminder,
+            "memory_updates": record.memory_updates,
+            "memory": self.memory.stats(),
+        })
+
+    def _summarizer_callable(self, raw_text: str) -> str | None:
+        """用评估方/引导者模型（C）生成窗口外历史摘要。失败返回 None 降级。"""
+        try:
+            if self.is_brainstorm:
+                system = (
+                    "你是头脑风暴摘要助手。请把一段头脑风暴对话压缩为 200 字以内的"
+                    "阶段成果摘要，保留已产生的候选方案、新角度、双方认可的阶段性结论"
+                    "与尚未解决的分歧。只输出摘要正文。"
+                )
+            else:
+                system = (
+                    "你是对话摘要助手。请把一段辩论对话压缩为 150 字以内的"
+                    "共识摘要，保留双方确立的核心立场、关键定义与分歧点。"
+                    "只输出摘要正文。"
+                )
+            result = self.judicator.client.chat(
+                [
+                    ChatMessage(role="system", content=system),
+                    ChatMessage(role="user", content=raw_text),
+                ],
+                timeout=90.0,
+            )
+            if result.ok and result.text.strip():
+                return result.text.strip()
+        except Exception:
+            return None
+        return None
+
+    def _stopped_before_continue(self) -> bool:
+        return self._immediate_event.is_set()
+
+    # -- 单次调用 ----------------------------------------------------------
+
+    def _invoke(self, speaker: Speaker, turn_index: int) -> str | None:
+        """构造提示词 → 留痕 → 调用 → 返回正文。空正文按失败重试一次。"""
+        cfg = self.config.get_speaker(speaker)
+        client = self.client_a if speaker is Speaker.A else self.client_b
+
+        force_anchor = False
+        if speaker is Speaker.A and self.config.anchor_interval > 0:
+            try:
+                force_anchor = self.ctx.budgeted_slice() and self._keyword_drift_detected()
+            except Exception:
+                force_anchor = False
+            if force_anchor:
+                self.journal.log_event("drift_detected", turn=turn_index,
+                                       action="force_anchor")
+                action_label = "引导纠偏" if self.is_brainstorm else "已强制回锚"
+                self._emit("log", {
+                    "message": f"检测到话题漂移，第 {turn_index} 轮{action_label}",
+                    "level": "warning",
+                })
+
+        messages = self.ctx.build_messages(
+            speaker, cfg.system_prompt,
+            turn_index=turn_index,
+            force_anchor=force_anchor,
+            memory_enabled=self.config.memory_enabled,
+        )
+        seq = self.journal.next_seq()
+
+        self._emit("calling", {
+            "speaker": speaker.value, "turn": turn_index, "model": cfg.model,
+        })
+
+        def _on_retry(attempt: int, wait: float, err: str) -> None:
+            self._emit("log", {
+                "message": f"{speaker.label} 第 {attempt} 次重试（等待 {wait}s）：{err}",
+                "level": "warning",
+            })
+
+        result = client.chat_with_retry(
+            messages,
+            max_retries=max(0, int(self.config.max_retries)),
+            cancel_event=self._immediate_event,
+            on_retry=_on_retry,
+        )
+
+        usage = dict(result.usage or {})
+        estimated = False
+        if result.ok and not usage:
+            prompt_text = "\n".join(m.content for m in messages)
+            pt = estimate_tokens(prompt_text)
+            ct = estimate_tokens(result.text)
+            usage = {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": pt + ct,
+                "estimated": True,
+            }
+            estimated = True
+
+        record = LlmCallRecord(
+            seq=seq,
+            turn=turn_index,
+            speaker=speaker.value,
+            endpoint=cfg.chat_url,
+            model=cfg.model,
+            params={
+                "temperature": result.request_body.get("temperature", cfg.temperature),
+                "max_tokens": result.request_body.get("max_tokens", cfg.max_tokens),
+                "timeout": cfg.timeout,
+                "stream": False,
+                "finish_reason": result.finish_reason,
+                "truncated": result.truncated,
+                "reasoning_tokens": result.reasoning_tokens,
+            },
+            prompt_messages=[m.to_dict() for m in messages],
+            response_text=result.text,
+            response_raw=result.raw if self.config.log_raw_response else None,
+            latency_ms=result.latency_ms,
+            usage=usage,
+            status="ok" if result.ok else "error",
+            error=result.error,
+        )
+        self.journal.log_call(record)
+
+        self.stats.record_call(
+            "a" if speaker is Speaker.A else "b",
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            estimated=estimated,
+            failed=not result.ok,
+        )
+
+        if not result.ok:
+            self._emit("log", {
+                "message": f"{speaker.label} 调用失败：{result.error}",
+                "level": "error",
+            })
+            return None
+
+        # v2 修复：调用成功但正文为空（推理模型只返回 reasoning 的极端情况）
+        text = (result.text or "").strip()
+        if not text:
+            self._emit("log", {
+                "message": (
+                    f"{speaker.label} 返回了空正文（reasoning/token 可能被耗尽）。"
+                    "本轮按失败处理，下轮自动重试。"
+                ),
+                "level": "warning",
+            })
+            return None
+
+        if result.truncated:
+            self._emit("log", {
+                "message": (
+                    f"{speaker.label} 的回答被 token 上限截断（可能不完整）。"
+                    "可增大 max_tokens 或改用简洁的提示词。"
+                ),
+                "level": "warning",
+            })
+        return text
+
+    # -- 记忆辅助 ----------------------------------------------------------
+
+    def _record_memory_argument(self, speaker: Speaker, text: str, turn_index: int) -> None:
+        """每轮把 A/B 的发言记入长期记忆论点库（供 C 逻辑分析与回看）。"""
+        try:
+            if not self.config.memory_enabled:
+                return
+            self.memory.record_argument(speaker.value, text[:200], turn_index)
+        except Exception:
+            pass
+
+    def _keyword_drift_detected(self) -> bool:
+        """v1 式关键词兜底（仅在 C 不可用时才真正有意义；C 启用时以 C 为准）。"""
+        if not self.memory.topic_keys:
+            return False
+        recent = self.ctx.budgeted_slice()[-3:]
+        effective = [t for t in recent if not t.failed]
+        if len(effective) < 2:
+            return False
+        hits = 0
+        for t in effective:
+            sample = ((t.question or "") + " " + (t.answer or ""))[:240]
+            if any(k and k in sample for k in self.memory.topic_keys):
+                hits += 1
+        return (hits / len(effective)) < 0.3
+
+    # -- 测试辅助 ----------------------------------------------------------
+
+    def run_synchronously(self, max_turns: int = 1) -> None:
+        """同步执行有限轮次，仅供自动化测试使用。"""
+        self._judgement_count = 0
+        self.stats.start()
+        self._set_state(RunState.RUNNING)
+        self.journal.log_event(
+            "session_start",
+            topic=self.config.topic,
+            mode=self.config.mode.value,
+            speaker_a=self.client_a.describe(),
+            speaker_b=self.client_b.describe(),
+            speaker_c=self.judicator.client.describe(),
+            judge_interval=self.config.judge_interval,
+            memory_enabled=self.config.memory_enabled,
+        )
+        if self.is_brainstorm:
+            self._kickoff()
+        for i in range(1, max_turns + 1):
+            if self._stop_event.is_set():
+                break
+            self._run_one_turn(i)
+        self._set_state(RunState.STOPPED)

@@ -1,0 +1,51 @@
+{
+  "topic": "如何让AI像哲学家一样提出问题，而不是仅仅限于解决问题",
+  "mode": "brainstorm",
+  "speaker_a": {
+    "name": "A",
+    "label": "发散方",
+    "base_url": "http://127.0.0.1:8788/v1",
+    "api_key": "",
+    "model": "auto",
+    "system_prompt": "你是一位富有创造力的头脑风暴发散方（角色 A）。你的任务是围绕引导者 C 布置的子问题，大胆提出新想法、新角度、候选方案与类比，敢于跳出常规，但每次输出都要具体、可讨论，禁止重复已说过的内容。",
+    "temperature": 0.9,
+    "max_tokens": 4096,
+    "timeout": 290.0,
+    "extra_headers": {}
+  },
+  "speaker_b": {
+    "name": "B",
+    "label": "挑战方",
+    "base_url": "http://127.0.0.1:8788/v1",
+    "api_key": "",
+    "model": "moma-vip-dsv4-flash/moma-vip-dsv4-flash",
+    "system_prompt": "你是一位严谨的头脑风暴挑战方（角色 B）。你的任务是针对发散方 A 的最新想法，从可行性、成本、反例、伦理、边界条件等角度进行挑战，指出漏洞并给出补强或替代方向，禁止空洞附和，也禁止重复讨论过的内容。",
+    "temperature": 0.75,
+    "max_tokens": 4096,
+    "timeout": 300.0,
+    "extra_headers": {}
+  },
+  "speaker_c": {
+    "name": "C",
+    "label": "引导者",
+    "base_url": "http://127.0.0.1:8788/v1",
+    "api_key": "",
+    "model": "moma-vip-dsv4-flash/moma-vip-dsv4-flash",
+    "system_prompt": "",
+    "temperature": 0.35,
+    "max_tokens": 8192,
+    "timeout": 300.0,
+    "extra_headers": {}
+  },
+  "window_turns": 40,
+  "context_budget_chars": 280000,
+  "anchor_interval": 0,
+  "summary_interval": 30,
+  "judge_interval": 3,
+  "stop_mode": "graceful",
+  "max_retries": 3,
+  "stall_pause_threshold": 5,
+  "log_raw_response": true,
+  "memory_enabled": true,
+  "c_anchor_enabled": true
+}

@@ -1,0 +1,220 @@
+"""配置读写（v2）：GUI 配置的持久化 + A/B/C 三方密钥保护。
+
+在 v1 基础上：
+- secrets 扩展到 a / b / c 三方；
+- config.json 存三方脱敏配置（含 C 的评估间隔、记忆开关等）。
+
+安全约定与 v1 完全一致：
+1. config.json 中的 api_key 一律脱敏；
+2. 真实密钥以 Windows DPAPI 加密存于 secrets.dat；
+3. 日志目录绝不出现明文密钥。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+
+from models import SessionConfig, SpeakerConfig, mask_secret
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.json"
+SECRETS_PATH = ROOT / "secrets.dat"
+LOG_DIR = ROOT / "logs"
+
+
+# --------------------------------------------------------------------------
+# DPAPI
+# --------------------------------------------------------------------------
+
+def _dpapi_available() -> bool:
+    return os.name == "nt"
+
+
+def _dpapi_protect(plain: str) -> bytes | None:
+    if not _dpapi_available():
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+
+        raw = plain.encode("utf-8")
+        blob_in = DATA_BLOB(len(raw), ctypes.cast(
+            ctypes.create_string_buffer(raw, len(raw)), ctypes.POINTER(ctypes.c_char)))
+        blob_out = DATA_BLOB()
+
+        if not crypt32.CryptProtectData(
+            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ):
+            return None
+
+        try:
+            buf = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+        return buf
+    except Exception:
+        return None
+
+
+def _dpapi_unprotect(cipher: bytes) -> str | None:
+    if not _dpapi_available():
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+
+        blob_in = DATA_BLOB(len(cipher), ctypes.cast(
+            ctypes.create_string_buffer(cipher, len(cipher)), ctypes.POINTER(ctypes.c_char)))
+        blob_out = DATA_BLOB()
+
+        if not crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+        ):
+            return None
+        try:
+            buf = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            kernel32.LocalFree(blob_out.pbData)
+        return buf.decode("utf-8")
+    except Exception:
+        return None
+
+
+def _fallback_obfuscate(plain: str) -> bytes:
+    return b"OBF1:" + base64.b64encode(plain.encode("utf-8"))
+
+
+def _fallback_deobfuscate(data: bytes) -> str | None:
+    if data.startswith(b"OBF1:"):
+        try:
+            return base64.b64decode(data[5:]).decode("utf-8")
+        except Exception:
+            return None
+    return None
+
+
+# --------------------------------------------------------------------------
+# 密钥存取
+# --------------------------------------------------------------------------
+
+def save_secrets(config: SessionConfig) -> bool:
+    """保存三方真实密钥到本机加密文件。"""
+    payload = {
+        "a": config.speaker_a.api_key or "",
+        "b": config.speaker_b.api_key or "",
+        "c": config.speaker_c.api_key or "",
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    blob = _dpapi_protect(raw.decode("utf-8"))
+    if blob is None:
+        blob = _fallback_obfuscate(raw.decode("utf-8"))
+    try:
+        SECRETS_PATH.write_bytes(blob)
+        return True
+    except OSError:
+        return False
+
+
+def load_secrets() -> dict[str, str]:
+    if not SECRETS_PATH.exists():
+        return {}
+    try:
+        blob = SECRETS_PATH.read_bytes()
+    except OSError:
+        return {}
+    plain = _dpapi_unprotect(blob)
+    if plain is None:
+        plain = _fallback_deobfuscate(blob)
+    if not plain:
+        return {}
+    try:
+        data = json.loads(plain)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        "a": str(data.get("a", "")),
+        "b": str(data.get("b", "")),
+        "c": str(data.get("c", "")),
+    }
+
+
+# --------------------------------------------------------------------------
+# 配置读写
+# --------------------------------------------------------------------------
+
+def save_config(config: SessionConfig, *, include_secrets: bool = True) -> bool:
+    try:
+        data = config.to_dict(mask=True)
+        CONFIG_PATH.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        return False
+    if include_secrets:
+        save_secrets(config)
+    return True
+
+
+def load_config() -> SessionConfig:
+    config = SessionConfig()
+    if CONFIG_PATH.exists():
+        try:
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            config = SessionConfig.from_dict(raw)
+        except (OSError, json.JSONDecodeError):
+            config = SessionConfig()
+
+    secrets = load_secrets()
+    for key, attr in (("a", "speaker_a"), ("b", "speaker_b"), ("c", "speaker_c")):
+        if secrets.get(key):
+            setattr(config, attr).api_key = secrets[key]
+    return config
+
+
+def verify_no_plaintext_secret() -> tuple[bool, list[str]]:
+    """自检：确认 config.json 中不含明文密钥。"""
+    problems: list[str] = []
+    if not CONFIG_PATH.exists():
+        return True, problems
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, [f"config.json 无法解析: {exc}"]
+
+    for key in ("speaker_a", "speaker_b", "speaker_c"):
+        sub = data.get(key) or {}
+        value = str(sub.get("api_key", ""))
+        if value and "***" not in value:
+            problems.append(f"{key}.api_key 疑似明文（未脱敏）")
+    return (not problems), problems
+
+
+__all__ = [
+    "ROOT",
+    "CONFIG_PATH",
+    "SECRETS_PATH",
+    "LOG_DIR",
+    "save_config",
+    "load_config",
+    "save_secrets",
+    "load_secrets",
+    "mask_secret",
+    "verify_no_plaintext_secret",
+]

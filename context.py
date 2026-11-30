@@ -1,0 +1,402 @@
+"""滑动窗口 + 长期记忆 + C 监督提醒的上下文管理（v2）。
+
+相对 v1 的增强：
+1. 默认窗口与预算大幅调大（用户要求"上下文使用到最大、不考虑 Token 用量"）：
+   - 默认 30 轮窗口 + 240000 字符预算，远超 v1 的 6 轮 / 24000；
+   - 预算不足时也不把"单轮超长"截断（v1 会把最旧轮整轮丢弃）；
+2. 注入 LongMemory 视图：A/B 的长期论点回溯、双方共识、历史逻辑冲突、
+   C 最近一次监查提醒 —— 相当于给双方装上"远距离记忆 + 实时外部监督"；
+3. 修复 v1 已知问题：C 判定的离题（drifting/severely_off）会强制注入回锚
+   指令（取代 v1 仅在 A 侧做关键词启发式漂移检测）；
+4. 摘要块保留窗口外历史（检查点摘要）。
+
+裁剪只发生在请求构造阶段；全量历史始终保留在 _turns 中并写入日志。
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from collections import Counter
+from typing import Any
+
+from memory import LongMemory
+from models import ChatMessage, DebateMode, Speaker, Turn
+
+
+class ConversationContext:
+    """线程安全：核心读写通过 _lock 保护。"""
+
+    def __init__(self, window_turns: int = 30) -> None:
+        self._lock = threading.RLock()
+        self.window_turns = max(1, int(window_turns))
+        #: 全量历史（永不裁剪），用于日志与统计
+        self._turns: list[Turn] = []
+        #: 用户设定的开场议题
+        self.topic: str = ""
+        #: 当前生效的窗口大小
+        self._window_turns = max(1, int(window_turns))
+        #: 上下文预算（字符数）。0 = 不启用
+        self.context_budget_chars: int = 0
+        #: 回锚间隔（轮）：0 = 不启用
+        self.anchor_interval: int = 0
+        #: 摘要间隔（轮）：0 = 不启用
+        self.summary_interval: int = 0
+        #: 摘要块缓存 {block_idx: text}
+        self._summary_blocks: dict[int, str] = {}
+        #: 长期记忆（v2）
+        self.memory: LongMemory | None = None
+        #: C 监督提醒是否启用（默认开）
+        self.c_anchor_enabled: bool = True
+        #: C 最近一次提醒文本（judicator 写入）
+        self._c_reminder: str = ""
+        #: 运行模式（对抗辩论 / 头脑风暴）
+        self.mode: DebateMode = DebateMode.DEBATE
+
+    # -- 写入 --------------------------------------------------------------
+
+    def append_turn(self, turn: Turn) -> None:
+        with self._lock:
+            self._turns.append(turn)
+
+    def set_topic(self, topic: str) -> None:
+        with self._lock:
+            self.topic = topic or ""
+
+    def set_mode(self, mode: DebateMode | None) -> None:
+        """设置运行模式（决定角色称谓与默认指令措辞）。"""
+        with self._lock:
+            self.mode = mode if mode is not None else DebateMode.DEBATE
+
+    def set_memory(self, memory: LongMemory | None) -> None:
+        with self._lock:
+            self.memory = memory
+
+    def set_c_reminder(self, reminder: str) -> None:
+        """注入 C 最近一次监查提醒（judicator 在每次评估后调用）。"""
+        with self._lock:
+            self._c_reminder = (reminder or "").strip()
+
+    def set_c_anchor_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.c_anchor_enabled = bool(enabled)
+
+    def update_window_turns(self, window_turns: int) -> int:
+        with self._lock:
+            val = max(1, int(window_turns))
+            self._window_turns = val
+            self.window_turns = val
+            return val
+
+    def set_context_budget(self, budget_chars: int) -> None:
+        with self._lock:
+            self.context_budget_chars = max(0, int(budget_chars))
+
+    def set_anchor_interval(self, interval: int) -> None:
+        with self._lock:
+            self.anchor_interval = max(0, int(interval))
+
+    def set_summary_interval(self, interval: int) -> None:
+        with self._lock:
+            self.summary_interval = max(0, int(interval))
+
+    # -- 读取 --------------------------------------------------------------
+
+    @property
+    def total_turns(self) -> int:
+        with self._lock:
+            return len(self._turns)
+
+    @property
+    def all_turns(self) -> list[Turn]:
+        with self._lock:
+            return list(self._turns)
+
+    def window_turns_slice(self) -> list[Turn]:
+        with self._lock:
+            n = self._window_turns
+            if n <= 0:
+                return list(self._turns)
+            return self._turns[-n:]
+
+    def budgeted_slice(self) -> list[Turn]:
+        """窗口 + 预算双重裁剪。
+
+        v2 改进：预算不足时先裁掉"失败轮"（无用占用），
+        仍超限才从远向近丢弃整轮。单轮超长内容不会被截断成半句。
+        """
+        with self._lock:
+            turns = self.window_turns_slice()
+            if self.context_budget_chars <= 0:
+                return turns
+            budget = int(self.context_budget_chars)
+            # 第一步：剔除失败轮（它们不该占预算）
+            effective = [t for t in turns if not t.failed]
+            if self._turns_chars(effective) <= budget:
+                return effective
+            # 第二步：从远向近丢弃最旧轮
+            while len(effective) > 1 and self._turns_chars(effective) > budget:
+                effective = effective[1:]
+            return effective
+
+    @staticmethod
+    def _turns_chars(turns: list[Turn]) -> int:
+        total = 0
+        for t in turns:
+            if t.failed:
+                continue
+            total += len(t.question or "") + len(t.answer or "")
+        return total
+
+    # -- 构造请求 ----------------------------------------------------------
+
+    def build_messages(
+        self,
+        speaker: Speaker,
+        system_prompt: str,
+        *,
+        extra_instruction: str = "",
+        include_topic_in_system: bool = True,
+        turn_index: int | None = None,
+        force_anchor: bool = False,
+        memory_enabled: bool = True,
+    ) -> list[ChatMessage]:
+        """构造发给指定说话人的完整提示词。
+
+        结构（按顺序）：
+          1. system：说话人系统提示词（含身份规则） + 辩题 + 历史共识摘要
+             + 长期记忆视图（含 C 监查提醒）
+          2. 历史：窗口内最近 N 轮
+          3. 最后一条 user：本轮指令（可能含回锚）
+        """
+        with self._lock:
+            turn_index = max(0, int(turn_index or 0))
+            messages: list[ChatMessage] = []
+
+            # --- 1. system ---
+            sys_text = (system_prompt or "").strip()
+            topic_label = "本次辩题" if self.mode is DebateMode.DEBATE else "本次头脑风暴主题"
+            if include_topic_in_system and self.topic.strip():
+                sys_text = (
+                    f"{sys_text}\n\n【{topic_label}】{self.topic.strip()}"
+                    if sys_text
+                    else f"【{topic_label}】{self.topic.strip()}"
+                )
+            summary = self._build_summary_text()
+            if summary:
+                summary_label = "历史共识摘要" if self.mode is DebateMode.DEBATE else "阶段性成果摘要"
+                if sys_text:
+                    sys_text = f"{sys_text}\n\n【{summary_label}】{summary}"
+                else:
+                    sys_text = summary
+
+            memory_view = ""
+            if memory_enabled and self.memory is not None:
+                memory_view = self.memory.memory_for_speaker(speaker, turn_index)
+            if memory_view.strip():
+                sys_text = (
+                    f"{sys_text}\n\n【长期记忆与监查】\n{memory_view.strip()}"
+                    if sys_text
+                    else memory_view.strip()
+                )
+            if sys_text:
+                messages.append(ChatMessage(role="system", content=sys_text))
+
+            # --- 2. 窗口内历史（预算裁剪） ---
+            for turn in self.budgeted_slice():
+                if turn.failed:
+                    continue
+                if speaker is Speaker.A:
+                    if turn.question:
+                        messages.append(ChatMessage(role="assistant", content=turn.question))
+                    if turn.answer:
+                        messages.append(ChatMessage(role="user", content=turn.answer))
+                else:
+                    if turn.question:
+                        messages.append(ChatMessage(role="user", content=turn.question))
+                    if turn.answer:
+                        messages.append(ChatMessage(role="assistant", content=turn.answer))
+
+            # --- 3. 本轮指令 ---
+            instruction = (extra_instruction or "").strip()
+            if not instruction:
+                instruction = self.default_instruction(speaker)
+            if force_anchor:
+                instruction = self._with_anchor(instruction)
+            elif self.c_anchor_enabled and self._c_reminder:
+                instruction = self._with_c_reminder(instruction)
+            elif self.anchor_interval and turn_index and turn_index % self.anchor_interval == 0:
+                instruction = self._with_anchor(instruction)
+            messages.append(ChatMessage(role="user", content=instruction))
+
+            return self._normalize(messages)
+
+    def _with_anchor(self, instruction: str) -> str:
+        if not self.topic.strip():
+            return instruction
+        if self.mode is DebateMode.BRAINSTORM:
+            return (
+                f"{instruction}\n\n"
+                f"【引导纠偏】本次头脑风暴主题是「{self.topic.strip()}」。"
+                "请停止原地打转，回到主题本身，从已提出的想法/角度继续推进，"
+                "不要重复已经说过的新点。"
+            )
+        return (
+            f"{instruction}\n\n"
+            f"【回锚提醒】本次辩题是「{self.topic.strip()}」。"
+            "若对话已明显偏离该议题，请立即把讨论拉回辩题本身，"
+            "并从双方已确立的共识继续。"
+        )
+
+    def _with_c_reminder(self, instruction: str) -> str:
+        """把评估方 C / 引导者 C 的最近提醒附加到本轮指令（监督闭环）。"""
+        label = "引导者C提醒" if self.mode is DebateMode.BRAINSTORM else "评估方C提醒"
+        return (
+            f"{instruction}\n\n"
+            f"【{label}】{self._c_reminder}"
+        )
+
+    def _build_summary_text(self) -> str:
+        with self._lock:
+            if not self._turns or self.summary_interval <= 0:
+                return ""
+            n = self._window_turns
+            cutoff = len(self._turns) - n
+            if cutoff <= 0 or not self._summary_blocks:
+                return ""
+            per = self.summary_interval
+            parts: list[str] = []
+            for block_idx in range(1, cutoff // per + 1):
+                text = self._summary_blocks.get(block_idx)
+                if text:
+                    parts.append(f"[§{(block_idx - 1) * per + 1}-{block_idx * per}] {text}")
+            return "\n".join(parts)
+
+    def maybe_summarize(self, interval: int, summarizer=None) -> None:
+        """在轮次结束时检查并补齐窗口外摘要块（幂等，按块去重）。"""
+        with self._lock:
+            if interval <= 0:
+                return
+            self.summary_interval = interval
+            n = self._window_turns
+            cutoff = len(self._turns) - n
+            if cutoff < interval:
+                return
+            latest_block = cutoff // interval
+            for block_idx in range(1, latest_block + 1):
+                if block_idx in self._summary_blocks:
+                    continue
+                start = (block_idx - 1) * interval
+                end = min(block_idx * interval, cutoff)
+                texts = self._turns[start:end]
+                lines: list[str] = []
+                for t in texts:
+                    if t.failed:
+                        continue
+                    if (t.question or "").strip():
+                        lines.append(f"A：{t.question.strip()}")
+                    if (t.answer or "").strip():
+                        lines.append(f"B：{t.answer.strip()}")
+                raw = "\n".join(lines)
+                if not raw.strip():
+                    self._summary_blocks[block_idx] = "（本轮区间全部失败，无有效内容）"
+                    continue
+                if summarizer is not None:
+                    try:
+                        out = summarizer(raw)
+                        if out and str(out).strip():
+                            self._summary_blocks[block_idx] = str(out).strip()
+                            continue
+                    except Exception:
+                        pass
+                self._summary_blocks[block_idx] = self._local_summarize(raw)
+
+    @staticmethod
+    def _local_summarize(text: str) -> str:
+        """本地抽取式摘要：取前 3 个非空句 + 最高频关键词。"""
+        lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+        preview = "；".join(lines[:3])[:240]
+        words = re.findall(r"[\u4e00-\u9fa5]{2,4}", text)
+        top = [w for w, _ in Counter(words).most_common(8) if len(w) >= 2]
+        return f"要点：{preview}" + (f"；关键词：{'、'.join(top)}" if top else "")
+
+    def default_instruction(self, speaker: Speaker) -> str:
+        """默认本轮指令：第一轮与后续轮不同（按运行模式措辞）。
+
+        对抗辩论：A 提问 / B 回答。
+        头脑风暴：A 发散 / B 挑战。
+        """
+        with self._lock:
+            is_first = not any(not t.failed for t in self._turns)
+        brainstorm = self.mode is DebateMode.BRAINSTORM
+
+        if speaker is Speaker.A:
+            if brainstorm:
+                if is_first:
+                    return (
+                        "请作为发散方 A，围绕引导者 C 的开场任务，"
+                        "大胆提出你的第一个新想法/新角度/候选方案。"
+                        "要求具体、有原创性、可被讨论。直接输出内容，不要复述本条指令。"
+                    )
+                return (
+                    "请作为发散方 A，基于双方已讨论的内容继续发散："
+                    "提出新的视角、新的候选方案，或对 B 的挑战做出回应并补强想法。"
+                    "禁止重复已经提过的想法。直接输出内容，不要复述本条指令。"
+                )
+            if is_first:
+                return (
+                    "请作为提问方，围绕本次辩题提出你的第一个问题或核心论点。"
+                    "要求观点明确、有追问价值。直接输出内容，不要复述本条指令。"
+                )
+            return (
+                "请针对对方刚才的回答，提出下一个问题或发起反驳。"
+                "必须直接针对对方上一轮的具体观点，禁止重复你已经提过的内容。"
+                "直接输出内容，不要复述本条指令。"
+            )
+
+        if brainstorm:
+            if is_first:
+                return (
+                    "请作为挑战方 B，针对 A 的第一个想法做出回应："
+                    "先指出其亮点与可行性，再从风险、反例、边界条件等角度进行挑战，"
+                    "并给出补强建议。直接输出内容，不要复述本条指令。"
+                )
+            return (
+                "请作为挑战方 B，针对 A 的最新思路进行挑战与补强："
+                "指出漏洞、反例、成本或伦理问题，或提出可执行的改进方向。"
+                "禁止空洞附和。直接输出内容，不要复述本条指令。"
+            )
+
+        if is_first:
+            return (
+                "请作为回答方，针对本次辩题直接给出你的应答或反方立场。"
+                "要求论证充分、逻辑清晰。直接输出内容，不要复述本条指令。"
+            )
+        return (
+            "请回应对方刚才的提问，给出你的回答或反驳。"
+            "必须直接针对对方上一轮的具体观点展开，禁止回避或复读。"
+            "直接输出内容，不要复述本条指令。"
+        )
+
+    # -- 内部 --------------------------------------------------------------
+
+    @staticmethod
+    def _normalize(messages: list[ChatMessage]) -> list[ChatMessage]:
+        """规范化消息序列，避免触发部分网关的严格校验。"""
+        merged: list[ChatMessage] = []
+        for msg in messages:
+            content = (msg.content or "").strip()
+            if not content:
+                continue
+            if merged and merged[-1].role == msg.role:
+                merged[-1] = ChatMessage(
+                    role=msg.role, content=merged[-1].content + "\n\n" + content
+                )
+            else:
+                merged.append(ChatMessage(role=msg.role, content=content))
+
+        if not merged:
+            merged.append(ChatMessage(role="user", content="请继续。"))
+        elif merged[-1].role != "user":
+            merged.append(ChatMessage(role="user", content="请继续。"))
+        return merged

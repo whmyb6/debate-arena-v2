@@ -1,0 +1,426 @@
+"""数据模型：说话人配置、对话轮次、评估记录、日志事件。
+
+增强版（debate-arena-v2）相对 v1 的变更：
+1. 在 A（提问方）、B（回答方）基础上新增 C（评估方/裁判）：
+   - C 由独立的 SpeakerConfig 配置（base_url / model / prompt 可独立指定），
+   - C 定期对 A/B 最新对话做「离题判定 + 前后逻辑一致性分析 + 推理链评估」，
+   - C 的评估结果既注入 A/B 的下一轮上下文（提醒双方不要跑题），
+     又写入长期记忆（Memory），构成系统的"外部监督"闭环。
+2. JudgeRecord：保存一次 C 评估的完整结构化结果（离题判定、逻辑冲突清单、
+   推理链评估、提醒文本、对记忆的更新），供界面展示与日志留痕。
+3. 用户要求"长期记忆能力、不用考虑 Token 用量、上下文使用到最大"：
+   因此 v2 默认把窗口与上下文预算调大（见 config.json），并引入 memory.py。
+
+安全约定与 v1 完全一致：
+- 任何含密钥字段导出时统一走 mask_secret()，绝不落盘明文；
+- 模型通道统一为 OpenAI 兼容协议。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+
+# --------------------------------------------------------------------------
+# 脱敏
+# --------------------------------------------------------------------------
+
+def mask_secret(value: str | None) -> str:
+    """把密钥脱敏为可安全落盘的字符串。"""
+    if not value:
+        return ""
+    text = str(value)
+    if len(text) <= 6:
+        return "***"
+    return f"{text[:3]}***{text[-2:]}"
+
+
+# --------------------------------------------------------------------------
+# 枚举
+# --------------------------------------------------------------------------
+
+class DebateMode(str, Enum):
+    """运行模式：对抗辩论 or 头脑风暴。"""
+
+    DEBATE = "debate"        # 对抗辩论：A 提问 / B 回答 / C 评估裁判
+    BRAINSTORM = "brainstorm"  # 头脑风暴：A 发散 / B 挑战 / C 引导出题+纠偏+总结
+
+    @property
+    def label(self) -> str:
+        return {DebateMode.DEBATE: "对抗辩论", DebateMode.BRAINSTORM: "头脑风暴"}[self]
+
+
+class Speaker(str, Enum):
+    """对话三方。"""
+
+    A = "A"  # 提问方 / 发散方
+    B = "B"  # 回答方 / 挑战方
+    C = "C"  # 评估方 / 引导者
+
+    @property
+    def label(self) -> str:
+        """默认称谓（辩论模式）。头脑风暴模式请用 SpeakerRole.label(speaker, mode)。"""
+        return {
+            Speaker.A: "提问方",
+            Speaker.B: "回答方",
+            Speaker.C: "评估方",
+        }[self]
+
+    @classmethod
+    def combatants(cls) -> list["Speaker"]:
+        """返回真正交锋的双方（A/B），不含第三方。"""
+        return [cls.A, cls.B]
+
+
+class SpeakerRole:
+    """按运行模式给出 A/B/C 的角色称谓与说明（用于提示词/界面/日志）。
+
+    读取时统一使用 label/description(speaker, mode)，避免各处硬编码。
+    内部用字符串键，避免枚举定义顺序耦合。
+    """
+
+    _DEBATE = {
+        "A": ("提问方", "提出尖锐问题与质询"),
+        "B": ("回答方", "直接回应质询并论证立场"),
+        "C": ("评估方", "判定跑题、分析逻辑、给出提醒"),
+    }
+    _BRAINSTORM = {
+        "A": ("发散方", "大胆提出新想法、新角度、候选方案"),
+        "B": ("挑战方", "从可行性、风险、漏洞等角度挑战并补强想法"),
+        "C": ("引导者", "出题、纠偏、总结阶段成果、引导下一步"),
+    }
+    _SCHEMA = {DebateMode.DEBATE: _DEBATE, DebateMode.BRAINSTORM: _BRAINSTORM}
+
+    @staticmethod
+    def label(speaker: "Speaker", mode: DebateMode = DebateMode.DEBATE) -> str:
+        return SpeakerRole._SCHEMA[mode][speaker.value][0]
+
+    @staticmethod
+    def description(speaker: "Speaker", mode: DebateMode = DebateMode.DEBATE) -> str:
+        return SpeakerRole._SCHEMA[mode][speaker.value][1]
+
+
+class RunState(str, Enum):
+    """编排状态机的全部状态。"""
+
+    IDLE = "IDLE"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    STOPPING = "STOPPING"
+    STOPPED = "STOPPED"
+    ERROR = "ERROR"
+
+    @property
+    def label(self) -> str:
+        return {
+            RunState.IDLE: "空闲",
+            RunState.RUNNING: "运行中",
+            RunState.PAUSED: "已暂停",
+            RunState.STOPPING: "停止中",
+            RunState.STOPPED: "已停止",
+            RunState.ERROR: "错误",
+        }[self]
+
+
+class StopMode(str, Enum):
+    """停止模式。"""
+
+    GRACEFUL = "graceful"
+    IMMEDIATE = "immediate"
+
+    @property
+    def label(self) -> str:
+        return "优雅停止" if self is StopMode.GRACEFUL else "立即停止"
+
+
+class DriftVerdict(str, Enum):
+    """C 的离题判定结论。"""
+
+    ON_TOPIC = "on_topic"          # 未离题
+    DRIFTING = "drifting"          # 正在漂移
+    SEVERELY_OFF = "severely_off"  # 严重离题
+
+    @property
+    def label(self) -> str:
+        return {
+            DriftVerdict.ON_TOPIC: "未离题",
+            DriftVerdict.DRIFTING: "轻度漂移",
+            DriftVerdict.SEVERELY_OFF: "严重离题",
+        }[self]
+
+
+# --------------------------------------------------------------------------
+# 模型通道配置
+# --------------------------------------------------------------------------
+
+@dataclass
+class SpeakerConfig:
+    """单个说话人所用的模型配置（OpenAI 兼容）。"""
+
+    name: str = "A"
+    label: str = "提问方"
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    system_prompt: str = ""
+    temperature: float = 0.7
+    #: 默认给足预算：推理模型会把大量 token 花在 reasoning 字段上，
+    #: 预算过小会导致 content 为 null（finish_reason=length）。
+    max_tokens: int = 4096
+    timeout: float = 180.0
+    #: 附加请求头，形如 {"X-Foo": "bar"}，用于特殊网关
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+    # -- 派生 --------------------------------------------------------------
+
+    @property
+    def chat_url(self) -> str:
+        """规范化出真正的补全地址。"""
+        raw = (self.base_url or "").strip().rstrip("/")
+        if not raw:
+            return ""
+        if raw.endswith("/chat/completions"):
+            return raw
+        if raw.endswith("/v1"):
+            return f"{raw}/chat/completions"
+        return f"{raw}/v1/chat/completions"
+
+    def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
+        data = asdict(self)
+        data["api_key"] = mask_secret(self.api_key) if mask else self.api_key
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SpeakerConfig":
+        known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        clean = {k: v for k, v in (data or {}).items() if k in known}
+        return cls(**clean)
+
+
+# --------------------------------------------------------------------------
+# 会话配置
+# --------------------------------------------------------------------------
+
+@dataclass
+class SessionConfig:
+    """一次完整博弈会话的配置。"""
+
+    topic: str = ""
+    #: 运行模式：对抗辩论(debate) / 头脑风暴(brainstorm)
+    mode: DebateMode = DebateMode.DEBATE
+    speaker_a: SpeakerConfig = field(default_factory=lambda: SpeakerConfig(
+        name="A", label="提问方",
+    ))
+    speaker_b: SpeakerConfig = field(default_factory=lambda: SpeakerConfig(
+        name="B", label="回答方",
+    ))
+    speaker_c: SpeakerConfig = field(default_factory=lambda: SpeakerConfig(
+        name="C", label="评估方",
+    ))
+    #: 滑动窗口保留的最近轮数
+    window_turns: int = 30
+    #: 上下文预算（字符数）：窗口内消息超限时从远向近裁剪；0 = 不启用
+    #: 用户要求"上下文使用到最大"，故默认给很大的预算（见 config.json）。
+    context_budget_chars: int = 240000
+    #: 回锚间隔（轮）：每 N 轮在指令中重申辩题；0 = 不启用
+    anchor_interval: int = 0
+    #: 摘要间隔（轮）：每 N 轮对窗口外历史生成滚动摘要；0 = 不启用
+    summary_interval: int = 50
+    #: 评估间隔（轮）：每 N 轮调用一次评估方 C；0 = 不启用
+    judge_interval: int = 5
+    #: 停止模式
+    stop_mode: StopMode = StopMode.GRACEFUL
+    #: 单次调用失败的最大重试次数
+    max_retries: int = 3
+    #: 连续失败多少轮后自动暂停（空转保护，非长度限制）
+    stall_pause_threshold: int = 5
+    #: 是否保存原始响应全文到日志
+    log_raw_response: bool = True
+    #: 是否把长期记忆注入 A/B 的上下文（默认开）
+    memory_enabled: bool = True
+    #: C 判定"轻度漂移/严重离题"后是否强制注入回锚指令（默认开）
+    c_anchor_enabled: bool = True
+
+    def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
+        return {
+            "topic": self.topic,
+            "mode": self.mode.value,
+            "speaker_a": self.speaker_a.to_dict(mask=mask),
+            "speaker_b": self.speaker_b.to_dict(mask=mask),
+            "speaker_c": self.speaker_c.to_dict(mask=mask),
+            "window_turns": self.window_turns,
+            "context_budget_chars": self.context_budget_chars,
+            "anchor_interval": self.anchor_interval,
+            "summary_interval": self.summary_interval,
+            "judge_interval": self.judge_interval,
+            "stop_mode": self.stop_mode.value,
+            "max_retries": self.max_retries,
+            "stall_pause_threshold": self.stall_pause_threshold,
+            "log_raw_response": self.log_raw_response,
+            "memory_enabled": self.memory_enabled,
+            "c_anchor_enabled": self.c_anchor_enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SessionConfig":
+        data = data or {}
+        cfg = cls(topic=data.get("topic", ""))
+        try:
+            cfg.mode = DebateMode(data.get("mode", DebateMode.DEBATE.value))
+        except ValueError:
+            cfg.mode = DebateMode.DEBATE
+        if isinstance(data.get("speaker_a"), dict):
+            cfg.speaker_a = SpeakerConfig.from_dict(data["speaker_a"])
+        if isinstance(data.get("speaker_b"), dict):
+            cfg.speaker_b = SpeakerConfig.from_dict(data["speaker_b"])
+        if isinstance(data.get("speaker_c"), dict):
+            cfg.speaker_c = SpeakerConfig.from_dict(data["speaker_c"])
+        cfg.window_turns = int(data.get("window_turns", cfg.window_turns))
+        cfg.context_budget_chars = int(
+            data.get("context_budget_chars", cfg.context_budget_chars)
+        )
+        cfg.anchor_interval = int(data.get("anchor_interval", cfg.anchor_interval))
+        cfg.summary_interval = int(data.get("summary_interval", cfg.summary_interval))
+        cfg.judge_interval = int(data.get("judge_interval", cfg.judge_interval))
+        try:
+            cfg.stop_mode = StopMode(data.get("stop_mode", cfg.stop_mode.value))
+        except ValueError:
+            pass
+        cfg.max_retries = int(data.get("max_retries", cfg.max_retries))
+        cfg.stall_pause_threshold = int(
+            data.get("stall_pause_threshold", cfg.stall_pause_threshold)
+        )
+        cfg.log_raw_response = bool(data.get("log_raw_response", True))
+        cfg.memory_enabled = bool(data.get("memory_enabled", True))
+        cfg.c_anchor_enabled = bool(data.get("c_anchor_enabled", True))
+        return cfg
+
+    def get_speaker(self, speaker: Speaker) -> SpeakerConfig:
+        return {
+            Speaker.A: self.speaker_a,
+            Speaker.B: self.speaker_b,
+            Speaker.C: self.speaker_c,
+        }[speaker]
+
+
+# --------------------------------------------------------------------------
+# 对话轮次与消息
+# --------------------------------------------------------------------------
+
+@dataclass
+class Turn:
+    """一轮对话：A 的提问 + B 的回答（C 的评估单独存于 JudgeRecord）。"""
+
+    index: int
+    question: str = ""
+    answer: str = ""
+    #: 本轮是否发生了调用失败
+    failed: bool = False
+    #: 失败原因（失败时非空）
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ChatMessage:
+    """一条待发送给模型的消息。"""
+
+    role: str
+    content: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"role": self.role, "content": self.content}
+
+
+# --------------------------------------------------------------------------
+# C 评估记录
+# --------------------------------------------------------------------------
+
+@dataclass
+class JudgeRecord:
+    """评估方 C 的一次完整评估结果。"""
+
+    turn: int
+    verdict: str = DriftVerdict.ON_TOPIC.value       # DriftVerdict.value
+    reasons: list[str] = field(default_factory=list)  # 判定理由（离题证据）
+    logic_conflicts: list[str] = field(default_factory=list)  # 逻辑冲突/前后不一
+    chain_assessment: str = ""                        # 推理链整体评估
+    reminder: str = ""                                # 给 A/B 的提醒（注入下一轮）
+    memory_updates: list[str] = field(default_factory=list)  # 本次对长期记忆的更新
+    status: str = "ok"
+    error: str = ""
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).astimezone().isoformat()
+    )
+
+    @property
+    def is_valid(self) -> bool:
+        return self.status == "ok"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# --------------------------------------------------------------------------
+# 日志事件
+# --------------------------------------------------------------------------
+
+@dataclass
+class LlmCallRecord:
+    """一次模型调用的完整留痕记录。
+
+    核心字段是 prompt_messages —— 发送给该模型的完整提示词（逐条 role+content）。
+    这是本项目"可追溯"要求的落点，任何裁剪逻辑都不得影响它。
+    """
+
+    seq: int
+    turn: int
+    speaker: str
+    endpoint: str
+    model: str
+    params: dict[str, Any]
+    prompt_messages: list[dict[str, str]]
+    response_text: str = ""
+    response_raw: Any = None
+    latency_ms: int = 0
+    usage: dict[str, Any] = field(default_factory=dict)
+    status: str = "ok"
+    error: str = ""
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).astimezone().isoformat()
+    )
+
+    @property
+    def prompt_full_text(self) -> str:
+        """把完整提示词渲染为人类可读文本（用于 prompts/ 分档存档）。"""
+        lines: list[str] = []
+        for i, msg in enumerate(self.prompt_messages, 1):
+            role = msg.get("role", "?")
+            content = msg.get("content", "")
+            lines.append(f"===== message[{i}] role={role} =====")
+            lines.append(content if isinstance(content, str) else str(content))
+            lines.append("")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# --------------------------------------------------------------------------
+# 工具
+# --------------------------------------------------------------------------
+
+def now_stamp() -> str:
+    """本地时间戳，用于目录名。"""
+    return time.strftime("%Y-%m-%d_%H-%M-%S")
+
+
+def new_session_id() -> str:
+    """生成会话 id：时间戳 + 毫秒，避免同一秒重复。"""
+    return f"{now_stamp()}_{int(time.time() * 1000) % 1000:03d}"
