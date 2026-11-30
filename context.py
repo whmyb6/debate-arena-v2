@@ -45,6 +45,9 @@ class ConversationContext:
         self._summary_blocks: dict[int, str] = {}
         #: 长期记忆（v2）
         self.memory: LongMemory | None = None
+        #: 注入 A/B 的长期记忆字符预算（v2 修复 P1：控制 prompt 规模，
+        #: 防止全量回溯把 B 的上下文推到 16K 字符触发网关 180s 超时）
+        self.memory_budget_chars: int = 6000
         #: C 监督提醒是否启用（默认开）
         self.c_anchor_enabled: bool = True
         #: C 最近一次提醒文本（judicator 写入）
@@ -83,6 +86,12 @@ class ConversationContext:
     def set_memory(self, memory: LongMemory | None) -> None:
         with self._lock:
             self.memory = memory
+
+    def set_memory_budget_chars(self, budget_chars: int) -> None:
+        """热更新 A/B 的长期记忆注入预算（字符）。0 视为默认 6000。"""
+        with self._lock:
+            val = int(budget_chars or 0)
+            self.memory_budget_chars = val if val > 0 else 6000
 
     def set_c_reminder(self, reminder: str) -> None:
         """注入 C 最近一次监查提醒（judicator 在每次评估后调用）。"""
@@ -135,8 +144,11 @@ class ConversationContext:
                 return list(self._turns)
             return self._turns[-n:]
 
-    def budgeted_slice(self) -> list[Turn]:
+    def budgeted_slice(self, budget: int | None = None) -> list[Turn]:
         """窗口 + 预算双重裁剪。
+
+        budget：角色级预算覆盖（None = 使用全局 context_budget_chars）。
+        用于给推理慢模型（B）配更小上下文（v2 错误报告 P1 根治）。
 
         v2 改进：预算不足时先裁掉"失败轮"（无用占用），
         仍超限才从远向近丢弃整轮。单轮超长内容不会被截断成半句。
@@ -145,9 +157,10 @@ class ConversationContext:
         """
         with self._lock:
             turns = self.window_turns_slice()
-            if self.context_budget_chars <= 0:
+            effective = int(budget) if budget and budget > 0 else self.context_budget_chars
+            if effective <= 0:
                 return turns
-            budget = int(self.context_budget_chars)
+            budget_val = effective
             n = len(turns)
             base = len(self._turns) - n  # turns[0] 在 _turns 中的下标
 
@@ -164,14 +177,14 @@ class ConversationContext:
                     continue
                 pairs.append((t, chars, base + i))
                 total += chars
-            if total <= budget or len(pairs) <= 1:
+            if total <= budget_val or len(pairs) <= 1:
                 return [t for t, _, _ in pairs]
             # 第二步：从远向近丢弃最旧轮（单遍前缀抠除）
             drop = 0
             for _, chars, _ in pairs:
                 total -= chars
                 drop += 1
-                if total <= budget or drop >= len(pairs) - 1:
+                if total <= budget_val or drop >= len(pairs) - 1:
                     break
             return [t for t, _, _ in pairs[drop:]]
 
@@ -196,17 +209,26 @@ class ConversationContext:
         turn_index: int | None = None,
         force_anchor: bool = False,
         memory_enabled: bool = True,
+        context_budget: int | None = None,
     ) -> list[ChatMessage]:
         """构造发给指定说话人的完整提示词。
+
+        context_budget：角色级上下文预算（字符），None = 使用全局
+        context_budget_chars。用于给推理慢模型（B）配更小的上下文窗口，
+        防止完整窗口历史触发网关 180s 超时（v2 错误报告 P1 根治）。
 
         结构（按顺序）：
           1. system：说话人系统提示词（含身份规则） + 辩题 + 历史共识摘要
              + 长期记忆视图（含 C 监查提醒）
-          2. 历史：窗口内最近 N 轮
+          2. 历史：窗口内最近 N 轮（角色级预算内）
           3. 最后一条 user：本轮指令（可能含回锚）
         """
         with self._lock:
             turn_index = max(0, int(turn_index or 0))
+            effective_budget = (
+                int(context_budget) if context_budget and context_budget > 0
+                else self.context_budget_chars
+            )
             messages: list[ChatMessage] = []
 
             # --- 1. system ---
@@ -228,7 +250,11 @@ class ConversationContext:
 
             memory_view = ""
             if memory_enabled and self.memory is not None:
-                memory_view = self.memory.memory_for_speaker(speaker, turn_index)
+                memory_view = self.memory.memory_for_speaker(
+                    speaker,
+                    turn_index,
+                    budget_chars=self.memory_budget_chars,
+                )
             if memory_view.strip():
                 sys_text = (
                     f"{sys_text}\n\n【长期记忆与监查】\n{memory_view.strip()}"
@@ -238,8 +264,8 @@ class ConversationContext:
             if sys_text:
                 messages.append(ChatMessage(role="system", content=sys_text))
 
-            # --- 2. 窗口内历史（预算裁剪） ---
-            for turn in self.budgeted_slice():
+            # --- 2. 窗口内历史（预算裁剪；B 等慢角色用角色级预算） ---
+            for turn in self.budgeted_slice(effective_budget):
                 if turn.failed:
                     continue
                 if speaker is Speaker.A:

@@ -382,40 +382,74 @@ class LongMemory:
                 lines.append("")
             return "\n".join(lines)
 
-    def memory_for_speaker(self, speaker: Speaker, turn: int) -> str:
+    def memory_for_speaker(self, speaker: Speaker, turn: int, *,
+                           budget_chars: int = 6000) -> str:
         """给 A/B 注入上下文的相关记忆 + C 最近提醒。
 
         只挑选与当前话题相关的论点（避免 A/B 上下文被无关历史淹没），
         但量级放宽 —— 用户要求上下文用满，因此保留最多 16 条论点。
+
+        修复 v2 错误报告 P1（502 根因之一）：
+        长期记忆全量回溯会把 B 的 prompt 从数百字符推到 1.6 万字符，
+        推理模型生成时长随之概率性突破网关 180s 硬超时。本方法现在按
+        budget_chars（默认 6000 字符）对注入体做预算裁剪 —— 优先保留
+        C 监查提醒与共识，论点库按热度取前缀并截断 claim，冲突限量，
+        确保 A/B 上下文规模稳定可控。
         """
         with self._lock:
-            lines: list[str] = []
+            parts: list[str] = []
+
+            # 1) 论点回溯（最高优先级考虑截断但不丢弃：按热度取前 N 条）
             args = self.get_arguments(speaker.value)
             if args:
-                lines.append(f"【{speaker.label}{speaker.value}的长期论点回溯】")
-                for a in args[:10]:
-                    lines.append(
-                        f"- 主题'{a.topic_key}'（第{a.first_turn}轮起的立场）：{a.claim[:100]}"
+                arg_lines = [f"【{speaker.label}{speaker.value}的长期论点回溯】"]
+                for a in args[:14]:
+                    arg_lines.append(
+                        f"- 主题'{a.topic_key}'（第{a.first_turn}轮起的立场）："
+                        f"{a.claim[:80]}"
                     )
-                lines.append("")
-            cons = self.get_consensus(5)
+                parts.append("\n".join(arg_lines))
+
+            # 2) 共识（他方不应推翻）—— 保持语义完整，限量
+            cons = self.get_consensus(4)
             if cons:
-                lines.append("【已确立的共识（他方不应推翻）】")
+                cons_lines = ["【已确立的共识（他方不应推翻）】"]
                 for c in cons:
-                    lines.append(f"- 第{c.turn}轮：{c.statement[:80]}")
-                lines.append("")
-            cerr = self.get_conflicts(5)
+                    cons_lines.append(f"- 第{c.turn}轮：{c.statement[:60]}")
+                parts.append("\n".join(cons_lines))
+
+            # 3) 历史逻辑冲突 —— 限量
+            cerr = self.get_conflicts(4)
             if cerr:
-                lines.append("【评估方C指出的历史逻辑问题（避免重犯）】")
+                conf_lines = ["【评估方C指出的历史逻辑问题（避免重犯）】"]
                 for c in cerr:
-                    lines.append(f"- 第{c.turn}轮 {c.speaker}：{c.description[:80]}")
-                lines.append("")
+                    conf_lines.append(f"- 第{c.turn}轮 {c.speaker}：{c.description[:60]}")
+                parts.append("\n".join(conf_lines))
+
+            # 4) C 监查提醒 —— 最高优先级，绝不截断（含/不含取决于预算）
+            reminder = ""
             if self._last_reminder:
-                lines.append(
+                reminder = (
                     f"【评估方C监查提醒（第{self._last_reminder_turn}轮）】"
                     f"{self._last_reminder}"
                 )
-            return "\n".join(lines)
+
+            # 预算裁剪：先拼装论点 + 共识 + 冲突，若超预算则逐步截断，
+            # 终保 C 提醒完整（它是下一轮动作的关键指导）。
+            base = "\n\n".join(parts)
+            budget = max(1000, int(budget_chars or 0))
+            if reminder:
+                if len(base) + len(reminder) + 2 <= budget:
+                    return f"{base}\n\n{reminder}"
+                # 预算不足：压缩各段，优先保留提醒
+                if len(reminder) + 2 <= budget:
+                    head = base[: max(400, budget - len(reminder) - 20)] + "…"
+                    return f"{head}\n\n{reminder}"
+                # 极端情况：提醒本身都超预算，截断提醒
+                return f"{reminder[: max(200, budget - 2)]}…" if len(reminder) > budget else reminder
+            if len(base) <= budget:
+                return base
+            return base[: budget - 3] + "…"
 
     # -- 快照 --------------------------------------------------------------
 

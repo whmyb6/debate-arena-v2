@@ -89,7 +89,8 @@ class MockHandler(urllib.request.BaseHandler):
     def set_judge_mode(self, mode: str) -> None:
         self.judge_mode = mode
 
-    def default_open(self, req: urllib.request.Request):
+    def default_open(self, req: urllib.request.Request, **kwargs):
+        # **kwargs 兼容 urlopen(req, timeout=...) 的显式关键字传入
         body = json.loads(req.data.decode("utf-8"))
         model = body.get("model", "")
         messages = body.get("messages", [])

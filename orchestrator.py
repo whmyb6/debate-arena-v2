@@ -38,6 +38,7 @@ from models import (
     RunState,
     SessionConfig,
     Speaker,
+    SpeakerConfig,
     StopMode,
     Turn,
     new_session_id,
@@ -65,6 +66,7 @@ class Orchestrator:
 
         self.ctx = ConversationContext(window_turns=config.window_turns)
         self.ctx.set_context_budget(config.context_budget_chars)
+        self.ctx.set_memory_budget_chars(config.memory_budget_chars)
         self.ctx.set_anchor_interval(config.anchor_interval)
         self.ctx.set_summary_interval(config.summary_interval)
         self.ctx.set_c_anchor_enabled(config.c_anchor_enabled)
@@ -598,7 +600,12 @@ class Orchestrator:
         return self._clients[speaker]
 
     def _invoke(self, speaker: Speaker, turn_index: int) -> str | None:
-        """构造提示词 → 留痕 → 调用 → 返回正文。空正文按失败重试一次。"""
+        """构造提示词 → 留痕 → 调用 → 返回正文。空正文按失败重试一次。
+
+        v2 错误报告 P2 降级：B 方（推理模型）失败且配置允许时，自动用
+        A 方的 auto 模型（快、从未 502）临时顶替一轮，避免整轮空转；
+        降级同样完整留痕（b_fallback 事件），并保留原失败信息。
+        """
         cfg = self.config.get_speaker(speaker)
         client = self._resolve_client(speaker)
 
@@ -622,6 +629,7 @@ class Orchestrator:
             turn_index=turn_index,
             force_anchor=force_anchor,
             memory_enabled=self.config.memory_enabled,
+            context_budget=cfg.max_context_chars,
         )
         seq = self.journal.next_seq()
 
@@ -630,6 +638,17 @@ class Orchestrator:
         })
 
         def _on_retry(attempt: int, wait: float, err: str) -> None:
+            # v2 错误报告 P1：重试过程必须落盘，让 502 等错误"尝试了几次"
+            # 完整可见（此前只有最后一次结果，看不出重试轨迹）。
+            safe_err = (err or "")[:300]
+            self.journal.log_event(
+                "llm_retry",
+                turn=turn_index,
+                speaker=speaker.value,
+                attempt=attempt,
+                wait_seconds=min(float(wait or 0), 9999.99),
+                error=safe_err,
+            )
             self._emit("log", {
                 "message": f"{speaker.label} 第 {attempt} 次重试（等待 {wait}s）：{err}",
                 "level": "warning",
@@ -690,6 +709,29 @@ class Orchestrator:
         )
 
         if not result.ok:
+            # ---- B 方失败降级（v2 错误报告 P2） ----
+            # 触发器：仅 B 方、且主模型确实失败、且降级开关开启且 A/B 模型不同
+            if (
+                speaker is Speaker.B
+                and self.config.b_fallback_enabled
+                and self._can_fallback_b()
+            ):
+                degraded = self._invoke_b_fallback(turn_index, original_error=result.error)
+                if degraded is not None:
+                    self.journal.log_event(
+                        "b_fallback",
+                        turn=turn_index,
+                        cause=result.error[:200],
+                        model=self.config.speaker_a.model,
+                    )
+                    self._emit("log", {
+                        "message": (
+                            f"挑战方 B 主模型失败，已用快速模型（auto）临时顶替一轮。"
+                            f"原因：{result.error}"
+                        ),
+                        "level": "warning",
+                    })
+                    return degraded
             self._emit("log", {
                 "message": f"{speaker.label} 调用失败：{result.error}",
                 "level": "error",
@@ -717,6 +759,109 @@ class Orchestrator:
                 "level": "warning",
             })
         return text
+
+    def _can_fallback_b(self) -> bool:
+        """B 降级可行性：A 有有效模型且与 B 不同（否则无意义）。"""
+        a_model = (self.config.speaker_a.model or "").strip()
+        b_model = (self.config.speaker_b.model or "").strip()
+        return bool(a_model) and a_model != b_model
+
+    def _invoke_b_fallback(self, turn_index: int, *, original_error: str) -> str | None:
+        """用 A 方的快速模型（auto）临时顶替 B 完成本轮回复。
+
+        独立于 _invoke 主流程：临时构造一份"快速挑战"配置与 client，
+        使用更小的上下文窗口与更短超时，尽量在网关 180s 内完成。
+        """
+        a_cfg = self.config.speaker_a
+        fallback_cfg = SpeakerConfig(
+            name="B",
+            label="挑战方",
+            base_url=a_cfg.base_url,
+            api_key=a_cfg.api_key,
+            # auto 是快速路由模型，A 方从未 502
+            model=a_cfg.model or "auto",
+            system_prompt=(
+                "你是一位严谨的头脑风暴挑战方（角色 B，降级模式）。"
+                "针对发散方 A 的最新想法，从可行性、风险、反例、边界条件等角度"
+                "快速挑战，指出漏洞并给出补强方向。要求精炼，300 字以内，"
+                "直接输出内容。"
+            ),
+            temperature=0.7,
+            max_tokens=1536,   # 轻负载，快速返回
+            timeout=120.0,     # 降级请求必须更短超时
+            extra_headers=dict(a_cfg.extra_headers or {}),
+        )
+        client = LlmClient(fallback_cfg)
+
+        # 用更小的注入预算，进一步压缩降级请求；完成后恢复原值
+        saved_budget = self.ctx.memory_budget_chars
+        self.ctx.set_memory_budget_chars(3000)
+        try:
+            messages = self.ctx.build_messages(
+                Speaker.B, fallback_cfg.system_prompt,
+                turn_index=turn_index,
+                memory_enabled=self.config.memory_enabled,
+            )
+        finally:
+            self.ctx.set_memory_budget_chars(saved_budget)
+        seq = self.journal.next_seq()
+        result = client.chat_with_retry(
+            messages,
+            max_retries=1,  # 降级只重试一次，避免再次长时间等待
+            cancel_event=self._immediate_event,
+        )
+
+        # 降级调用同样完整留痕（模型名标记 auto-fallback）
+        usage = dict(result.usage or {})
+        estimated = False
+        if result.ok and not usage:
+            pt = estimate_tokens("\n".join(m.content for m in messages))
+            ct = estimate_tokens(result.text)
+            usage = {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": pt + ct,
+                "estimated": True,
+            }
+            estimated = True
+        record = LlmCallRecord(
+            seq=seq,
+            turn=turn_index,
+            speaker=Speaker.B.value,
+            endpoint=fallback_cfg.chat_url,
+            model=f"{fallback_cfg.model}(fallback)",
+            params={
+                "temperature": fallback_cfg.temperature,
+                "max_tokens": fallback_cfg.max_tokens,
+                "timeout": fallback_cfg.timeout,
+                "stream": False,
+                "finish_reason": result.finish_reason,
+                "truncated": result.truncated,
+                "reasoning_tokens": result.reasoning_tokens,
+                "fallback": True,
+                "original_error": (original_error or "")[:200],
+            },
+            prompt_messages=[m.to_dict() for m in messages],
+            response_text=result.text,
+            response_raw=result.raw if self.config.log_raw_response else None,
+            latency_ms=result.latency_ms,
+            usage=usage,
+            status="ok" if result.ok else "error",
+            error=result.error,
+        )
+        self.journal.log_call(record)
+        self.stats.record_call(
+            "b",
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            estimated=estimated,
+            failed=not result.ok,
+        )
+
+        text = (result.text or "").strip()
+        if result.ok and text:
+            return text
+        return None
 
     # -- 记忆辅助 ----------------------------------------------------------
 

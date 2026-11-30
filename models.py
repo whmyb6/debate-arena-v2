@@ -171,7 +171,14 @@ class SpeakerConfig:
     #: 默认给足预算：推理模型会把大量 token 花在 reasoning 字段上，
     #: 预算过小会导致 content 为 null（finish_reason=length）。
     max_tokens: int = 4096
-    timeout: float = 180.0
+    #: 客户端超时。网关 180s 硬断（upstream connect timeout after 180000ms），
+    #: 客户端必须低于 180s 才能在网关断开前自行超时进入重试，
+    #: 避免"等 300s + 网关 180s 断开 + 空等 120s"的时间浪费。
+    timeout: float = 165.0
+    #: 本角色注入的上下文预算上限（字符）。0 = 继承全局 context_budget_chars。
+    #: 用于给"推理慢模型"（如 B 的 moma-vip-dsv4-flash）设置更小的上下文，
+    #: 避免完整窗口历史让推理链超长，触发网关 180s 硬超时（v2 错误报告 P1 根治）。
+    max_context_chars: int = 0
     #: 附加请求头，形如 {"X-Foo": "bar"}，用于特殊网关
     extra_headers: dict[str, str] = field(default_factory=dict)
 
@@ -242,6 +249,11 @@ class SessionConfig:
     log_raw_response: bool = True
     #: 是否把长期记忆注入 A/B 的上下文（默认开）
     memory_enabled: bool = True
+    #: A/B 长期记忆注入的字符预算（默认 6000）。控制 prompt 规模，
+    #: 防止全量回溯导致推理模型触发网关 180s 超时（v2 错误报告 P1）。
+    memory_budget_chars: int = 6000
+    #: B 方（推理模型）失败时是否自动用 A 的快速模型临时顶替（P2 降级）
+    b_fallback_enabled: bool = True
     #: C 判定"轻度漂移/严重离题"后是否强制注入回锚指令（默认开）
     c_anchor_enabled: bool = True
 
@@ -262,6 +274,8 @@ class SessionConfig:
             "stall_pause_threshold": self.stall_pause_threshold,
             "log_raw_response": self.log_raw_response,
             "memory_enabled": self.memory_enabled,
+            "memory_budget_chars": self.memory_budget_chars,
+            "b_fallback_enabled": self.b_fallback_enabled,
             "c_anchor_enabled": self.c_anchor_enabled,
         }
 
@@ -296,6 +310,10 @@ class SessionConfig:
         )
         cfg.log_raw_response = bool(data.get("log_raw_response", True))
         cfg.memory_enabled = bool(data.get("memory_enabled", True))
+        cfg.memory_budget_chars = int(
+            data.get("memory_budget_chars", cfg.memory_budget_chars)
+        )
+        cfg.b_fallback_enabled = bool(data.get("b_fallback_enabled", True))
         cfg.c_anchor_enabled = bool(data.get("c_anchor_enabled", True))
         return cfg
 

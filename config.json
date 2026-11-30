@@ -10,7 +10,7 @@
     "system_prompt": "你是一位富有创造力的头脑风暴发散方（角色 A）。你的任务是围绕引导者 C 布置的子问题，大胆提出新想法、新角度、候选方案与类比，敢于跳出常规，但每次输出都要具体、可讨论，禁止重复已说过的内容。",
     "temperature": 0.9,
     "max_tokens": 4096,
-    "timeout": 290.0,
+    "timeout": 165.0,
     "extra_headers": {}
   },
   "speaker_b": {
@@ -22,7 +22,8 @@
     "system_prompt": "你是一位严谨的头脑风暴挑战方（角色 B）。你的任务是针对发散方 A 的最新想法，从可行性、成本、反例、伦理、边界条件等角度进行挑战，指出漏洞并给出补强或替代方向，禁止空洞附和，也禁止重复讨论过的内容。",
     "temperature": 0.75,
     "max_tokens": 4096,
-    "timeout": 300.0,
+    "timeout": 165.0,
+    "max_context_chars": 24000,
     "extra_headers": {}
   },
   "speaker_c": {
@@ -34,7 +35,8 @@
     "system_prompt": "",
     "temperature": 0.35,
     "max_tokens": 8192,
-    "timeout": 300.0,
+    "timeout": 165.0,
+    "max_context_chars": 60000,
     "extra_headers": {}
   },
   "window_turns": 40,
@@ -47,5 +49,7 @@
   "stall_pause_threshold": 5,
   "log_raw_response": true,
   "memory_enabled": true,
+  "memory_budget_chars": 6000,
+  "b_fallback_enabled": true,
   "c_anchor_enabled": true
 }
