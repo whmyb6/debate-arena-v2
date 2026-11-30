@@ -48,6 +48,7 @@
   "stop_mode": "graceful",
   "max_retries": 3,
   "stall_pause_threshold": 5,
+  "auto_recover_seconds": 180.0,
   "log_raw_response": true,
   "memory_enabled": true,
   "memory_budget_chars": 6000,

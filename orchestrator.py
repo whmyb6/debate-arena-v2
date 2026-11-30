@@ -121,6 +121,14 @@ class Orchestrator:
         self._recover_check_at = 0.0
         #: 上一轮异步启动的 C 评估线程（P2-15：B/C 并行）
         self._judicator_thread: threading.Thread | None = None
+        #: 后台摘要线程（方案A：历史摘要与 A/B 对弈异步，避免第 N 轮边界阻塞）
+        self._summary_thread: threading.Thread | None = None
+        #: summary 线程专用客户端（独立于 judicator.client，避免流式回调串台）
+        #: 惰性创建：仅当摘要线程需要真实调用时实例化。
+        self._summary_client: LlmClient | None = None
+        #: 摘要线程当前是否正在运行（防止并发重复摘要同一块）
+        self._summary_running = False
+        self._summary_lock = threading.Lock()
 
     # -- 状态 --------------------------------------------------------------
 
@@ -284,6 +292,9 @@ class Orchestrator:
                 # 等它结束再做本轮（避免评估基于不完整快照，且线程不堆积）。
                 if self._judicator_thread is not None:
                     self._judicator_thread.join(timeout=0.05)
+                # 摘要线程收敛检查（方案A）：若上一轮异步摘要仍占坑，
+                # 用短超时轮询等待——摘要通常远快于 A/B 调用，几乎无感知。
+                self._join_summary_thread(timeout=0.05)
                 if not self._wait_if_paused():
                     break
                 turn_index += 1
@@ -315,10 +326,11 @@ class Orchestrator:
             return
 
         self._emit("stats", self.stats.snapshot())
-        # 会话结束前收敛最后一批异步 C 评估线程（P2-15）
+        # 会话结束前收敛最后一批异步 C 评估线程 + 后台摘要线程（方案A）
         if self._judicator_thread is not None:
             self._judicator_thread.join(timeout=15.0)
             self._judicator_thread = None
+        self._join_summary_thread(timeout=15.0)
         self.journal.log_event("session_end", turns=turn_index)
         # 长期记忆审计快照
         try:
@@ -456,11 +468,18 @@ class Orchestrator:
         })
 
     def _run_c_judge(self, turn_index: int) -> None:
-        """在子线程内执行 C 评估（流式回调绑定/解绑在调用前后）。"""
+        """在子线程内执行 C 评估（流式回调绑定/解绑在调用前后）。
+
+        方案A（P2-15 增强）：judge 使用 ctx.all_turns 的**快照副本**，
+        避免并行时下一轮 A/B 推进把新内容混入本次评估输入——
+        评估必须基于"第 N 轮结束瞬间"的对话状态，与下一轮 A 的
+        模型调用是真正独立的并行任务。
+        """
+        snapshot = list(self.ctx.all_turns)
         self._bind_c_stream(turn_index)
         try:
             self.judicator.judge(
-                self.ctx.all_turns,
+                snapshot,
                 turn_index=turn_index,
                 on_record=lambda r, m, res: self._record_judge(r, m, res, turn_index),
             )
@@ -528,9 +547,8 @@ class Orchestrator:
         self.ctx.append_turn(turn)
         self.journal.log_turn_end(turn)
         if self.config.summary_interval > 0:
-            self.ctx.maybe_summarize(
+            self._maybe_summarize_async(
                 interval=self.config.summary_interval,
-                summarizer=self._summarizer_callable,
             )
 
         # C 评估（每 judge_interval 轮）
@@ -541,6 +559,118 @@ class Orchestrator:
         self._emit("log", {
             "message": f"第 {turn_index} 轮完成，耗时 {int(time.time() - turn_start)}s"
         })
+
+    # -- 异步摘要（方案A） ------------------------------------------------
+
+    def _join_summary_thread(self, timeout: float = 0.05) -> None:
+        """短超时轮询等待后台摘要线程结束（幂等）。
+
+        摘要线程通常远快于 A/B 模型调用：B 回答期间累积的缺失块
+        在下一轮 A 调用尚未结束前就已补完，因此几乎不产生阻塞。
+        仅当摘要恰好与 A 调用同时结束、又新产生缺失块时才会短暂等待。
+        """
+        with self._summary_lock:
+            t = self._summary_thread
+        if t is None or not t.is_alive():
+            return
+        t.join(timeout=timeout)
+        if not t.is_alive():
+            with self._summary_lock:
+                if self._summary_thread is t:
+                    self._summary_thread = None
+
+    def _maybe_summarize_async(self, interval: int) -> None:
+        """检查并补齐窗口外摘要块；模型调用在后台线程执行，不阻塞主循环。
+
+        与旧同步版（ctx.maybe_summarize with summarizer）的区别：
+        - 主线程只做"有哪些缺失块"的轻量判定 + 本地兜底占位；
+        - 真实模型摘要（_summarizer_callable）放到 _summary_thread；
+        - 线程收敛由 _run_loop 每轮开头 _join_summary_thread(timeout=0.05) 完成。
+
+        并发安全：_summary_blocks 的读写都通过 ctx._lock（RLock），
+        线程间天然互斥；to_process 快照避免后台线程与主循环竞态重复。
+        """
+        with self._summary_lock:
+            if interval <= 0 or self._summary_running:
+                return
+            self._summary_running = True
+
+        def _worker() -> None:
+            try:
+                # 在后台线程内扫描缺失块并依次摘要（含模型调用）
+                self.ctx.maybe_summarize(
+                    interval=interval,
+                    summarizer=self._async_summarizer_callable,
+                )
+            except Exception:
+                pass
+            finally:
+                with self._summary_lock:
+                    self._summary_running = False
+
+        with self._summary_lock:
+            if self._summary_thread is not None and self._summary_thread.is_alive():
+                self._summary_running = False
+                return
+            self._summary_thread = threading.Thread(
+                target=_worker, name="summary-background", daemon=True
+            )
+            self._summary_thread.start()
+
+    def _async_summarizer_callable(self, raw_text: str) -> str | None:
+        """后台摘要线程内执行的模型摘要（慢调用，不碰主线程）。
+
+        使用独立的 _summary_client（按 speaker_c 配置惰性创建），
+        与 C 评估线程共享的网络端点独立连接，避免流式回调串台。
+        模型名标记为 <c_model>(summary)，便于日志区分摘要调用。
+        """
+        try:
+            with self._summary_lock:
+                if self._summary_client is None:
+                    # 独立客户端：不绑定 judicator.on_delta，防止与评估线程串流
+                    cfg = SpeakerConfig(
+                        name="C",
+                        label="评估方",
+                        base_url=self.config.speaker_c.base_url,
+                        api_key=self.config.speaker_c.api_key,
+                        model=f"{self.config.speaker_c.model}(summary)",
+                        system_prompt="",
+                        temperature=0.35,
+                        max_tokens=self.config.speaker_c.max_tokens,
+                        timeout=self.config.speaker_c.timeout,
+                        extra_headers=dict(self.config.speaker_c.extra_headers or {}),
+                    )
+                    self._summary_client = LlmClient(cfg)
+            client = self._summary_client
+            system = (
+                "你是头脑风暴摘要助手。请把一段头脑风暴对话压缩为 200 字以内的"
+                "阶段成果摘要，保留已产生的候选方案、新角度、双方认可的阶段性结论"
+                "与尚未解决的分歧。只输出摘要正文。"
+                if self.is_brainstorm
+                else (
+                    "你是对话摘要助手。请把一段辩论对话压缩为 150 字以内的"
+                    "共识摘要，保留双方确立的核心立场、关键定义与分歧点。"
+                    "只输出摘要正文。"
+                )
+            )
+            result = client.chat(
+                [
+                    ChatMessage(role="system", content=system),
+                    ChatMessage(role="user", content=raw_text),
+                ],
+                timeout=90.0,
+            )
+            # 摘要后台静默完成：不绑定 on_delta，流式增量自然无人消费，
+            # 结果与普通调用同构。
+            if result.ok and result.text.strip():
+                return result.text.strip()
+        except Exception:
+            return None
+        return None
+
+    def _summarizer_callable(self, raw_text: str) -> str | None:
+        """兼容旧同步调用路径（外部/测试可能仍直接传 summarizer）。"""
+        return self._async_summarizer_callable(raw_text)
 
     # -- C 评估留痕 --------------------------------------------------------
 
@@ -1012,8 +1142,9 @@ class Orchestrator:
             if self._stop_event.is_set():
                 break
             self._run_one_turn(i)
-        # 收敛异步 C 评估线程，保证同步语义（测试/脚本可立即读 stats）
+        # 收敛异步 C 评估线程 + 后台摘要线程，保证同步语义（测试/脚本可立即读 stats）
         if self._judicator_thread is not None:
             self._judicator_thread.join(timeout=30.0)
             self._judicator_thread = None
+        self._join_summary_thread(timeout=30.0)
         self._set_state(RunState.STOPPED)

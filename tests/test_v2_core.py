@@ -103,7 +103,7 @@ class MockHandler(urllib.request.BaseHandler):
             content = f"B第{len(self.calls)}答：法律人格应限于自然人与法人，AI不适用。"
         elif model == "mock-c":
             content = self._judge_response(messages)
-        elif model in ("mock-summary",):
+        elif model in ("mock-c(summary)",) or model.endswith("(summary)"):
             content = "双方围绕法律人格的定义边界展开，A追问定义，B坚持限定自然人与法人。"
 
         raw = {
@@ -580,6 +580,118 @@ def test_auto_recover() -> None:
         t2.join(1.0)
 
 
+def test_async_summary() -> None:
+    """[6] 方案A：历史摘要后台异步化（不阻塞主循环）。"""
+    print("[6] 异步摘要后台化（方案A）")
+    from orchestrator import Orchestrator
+
+    cfg = make_config(
+        judge_interval=5, window_turns=4, max_retries=1,
+        summary_interval=2, memory_enabled=True,
+    )
+    handler = MockHandler()
+    events: list[tuple[str, dict]] = []
+
+    def on_event(t: str, p: dict) -> None:
+        events.append((t, p))
+
+    with patch("urllib.request.urlopen", handler.default_open):
+        orch = Orchestrator(
+            cfg, on_event=on_event, log_root=ROOT / "_test_logs_v2",
+        )
+        orch.client_a = _MockClient("mock-a", handler)
+        orch.client_b = _MockClient("mock-b", handler)
+        # 摘要用独立 mock：标记为 mock-summary，_MockClient.chat 会走 handler.default_open
+        # 摘要线程用 self._summary_client（speaker_c 配置），统一走同一 handler
+        orch.judicator.client = _MockClient("mock-c", handler)
+
+        orch.run_synchronously(max_turns=6)
+
+    check("运行6轮无失败", orch.stats.turns_failed == 0)
+    # 摘要线程应已结束（run_synchronously 尾部收敛）
+    check("后台摘要线程已收敛", orch._summary_thread is None
+          or not orch._summary_thread.is_alive())
+    # 摘要块应已生成（窗口4轮，第2/4轮各产生一个缺失块 → summary_interval=2）
+    with orch.ctx._lock:
+        blocks = dict(orch.ctx._summary_blocks)
+    check("产生了摘要块", len(blocks) >= 1, f"blocks={list(blocks)}")
+    first_val = next(iter(blocks.values()), "")
+    check("摘要块由模型生成（非本地兜底）",
+          "要点：" not in first_val and len(first_val) > 0, f"val={first_val[:50]}")
+    # 摘要字符预算生效：_build_summary_text 可拼出阶段性成果摘要
+    summ = orch.ctx._build_summary_text()
+    check("构建请求时已包含摘要文本", "§" in summ and "[" in summ, f"summary={summ[:60]}")
+    # 异步执行验证：模型摘要调用标记（mock-c(summary) 专用模型名被用于摘要请求）
+    models_used = {c.get("model") for c in handler.calls}
+    check("摘要调用走独立模型标记",
+          any(m and "(summary)" in m for m in models_used),
+          f"models={models_used}")
+
+
+def test_parallel_c_and_a() -> None:
+    """[7] 方案A核心：C 评估线程与下一轮 A 调用并行重叠（省时关键）。"""
+    print("[7] C评估与下一轮A并行重叠（方案A核心）")
+    from orchestrator import Orchestrator
+
+    cfg = make_config(
+        judge_interval=3, window_turns=30, max_retries=1,
+    )
+    handler = MockHandler()
+    # 慢C：mock-c 响应延迟 0.5s，模拟真实 C 模型耗时（A/B 秒回）
+    original_open = handler.default_open
+
+    def slow_judge_open(req, **kwargs):
+        body = json.loads(req.data.decode("utf-8"))
+        if body.get("model") == "mock-c":
+            time.sleep(0.5)
+        return original_open(req, **kwargs)
+
+    handler.default_open = slow_judge_open
+
+    with patch("urllib.request.urlopen", handler.default_open):
+        orch = Orchestrator(
+            cfg, on_event=lambda t, p: None, log_root=ROOT / "_dbg_logs",
+        )
+        # 追踪每次调用的时刻（绝对单调时间）
+        calls: list[dict] = []
+
+        class TrackingClient(_MockClient):
+            def chat(self, messages, *, timeout=None, cancel_event=None):
+                body = json.loads(messages[0].content if messages else "{}") if False else {}
+                t0 = time.monotonic()
+                r = super().chat(messages, timeout=timeout, cancel_event=cancel_event)
+                calls.append({"model": self.model, "t": time.monotonic() - t0,
+                              "end": time.monotonic(), "start": time.monotonic() - (time.monotonic() - t0)})
+                return r
+
+        orch.client_a = TrackingClient("mock-a", handler)
+        orch.client_b = TrackingClient("mock-b", handler)
+        orch.judicator.client = TrackingClient("mock-c", handler)
+
+        orch.run_synchronously(max_turns=6)
+
+    # 第3轮 C 评估（0.5s）应于第4轮 A 调用并行
+    c3 = [c for c in calls if c["model"] == "mock-c"]
+    a4 = [c for c in calls if c["model"] == "mock-a"]
+    check("产生了C评估调用", len(c3) >= 1)
+    check("产生了第4轮A调用", len(a4) >= 1)
+    # 验证重叠：第3轮C评估的窗口 [start, end] 与第4轮A的窗口重叠
+    # 由于 run_synchronously 收敛 C 线程后才返回，取时间窗口判断
+    timeline = sorted(calls, key=lambda c: c["start"])
+    check("时间线非空", len(timeline) >= 4)
+    # 直接验证：在 A4 调用进行期间 C3 是否已结束 —— 关键断言：
+    # 若串行，C3.end <= A4.start；若并行，C3.end >= A4.start（重叠）
+    c3_last = max((c for c in calls if c["model"] == "mock-c"), key=lambda c: c["start"])
+    a4_first = min((c for c in calls if c["model"] == "mock-a" and c["start"] >= c3_last["start"]),
+                   key=lambda c: c["start"], default=None)
+    if a4_first is not None:
+        overlap = c3_last["end"] > a4_first["start"]
+        check("C评估与下一轮A并行重叠",
+              overlap, f"C3 end={c3_last['end']:.2f} A4 start={a4_first['start']:.2f}")
+    else:
+        check("C评估与下一轮A并行重叠", False, "未找到C之后的A调用")
+
+
 def main() -> None:
     global PASS, FAIL
     test_models()
@@ -587,6 +699,8 @@ def main() -> None:
     test_context()
     test_judicator()
     test_orchestrator()
+    test_async_summary()
+    test_parallel_c_and_a()
     test_auto_recover()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1
