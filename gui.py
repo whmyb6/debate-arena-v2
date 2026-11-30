@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QTextCursor
@@ -116,6 +118,9 @@ class SpeakerPanel(QGroupBox):
     def __init__(self, speaker: Speaker, parent: QWidget | None = None) -> None:
         super().__init__(f"{speaker.label} {speaker.value}", parent)
         self.speaker = speaker
+        #: UI 不可编辑的进阶字段快照（load() 时保存，dump() 时合并回），
+        #: 防止启动时用默认值覆盖磁盘已配置的值（如 max_context_chars）。
+        self._extra_fields: dict[str, Any] = {}
         form = QFormLayout(self)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -183,6 +188,10 @@ class SpeakerPanel(QGroupBox):
         self.max_tokens.setValue(int(cfg.max_tokens))
         self.timeout.setValue(float(cfg.timeout))
         self.system_prompt.setPlainText(cfg.system_prompt)
+        # 保存 UI 不展示的进阶字段，dump 时合并回去
+        self._extra_fields = {
+            "max_context_chars": cfg.max_context_chars,
+        }
 
     def dump(self) -> SpeakerConfig:
         return SpeakerConfig(
@@ -195,6 +204,7 @@ class SpeakerPanel(QGroupBox):
             temperature=self.temperature.value(),
             max_tokens=self.max_tokens.value(),
             timeout=self.timeout.value(),
+            max_context_chars=int(self._extra_fields.get("max_context_chars", 0)),
         )
 
     def set_role_title(self, label: str) -> None:
@@ -555,7 +565,10 @@ class MainWindow(QMainWindow):
         self._apply_mode_ui(cfg.mode)
 
     def collect_config(self) -> SessionConfig:
-        cfg = SessionConfig()
+        cfg = copy.deepcopy(self.config) if self.config is not None else SessionConfig()
+        # 从 UI 控件覆盖用户可见字段；UI 不可见的进阶字段
+        # （max_context_chars / memory_budget_chars / b_fallback_enabled 等）
+        # 继承磁盘已加载值，避免启动时被默认值覆盖丢失。
         cfg.topic = self.topic.toPlainText().strip()
         mode = DebateMode(self.mode_select.currentData() or DebateMode.DEBATE.value)
         cfg.mode = mode
