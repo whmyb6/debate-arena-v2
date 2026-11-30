@@ -11,6 +11,7 @@
     "temperature": 0.9,
     "max_tokens": 4096,
     "timeout": 165.0,
+    "max_context_chars": 0,
     "extra_headers": {}
   },
   "speaker_b": {
