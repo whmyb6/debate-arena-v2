@@ -4,7 +4,23 @@
 - y（patch）：每修改一个功能 / 修复一个 bug，y +1；
 - x（minor）：每增加一个新功能，x +1（y 归零）。
 
-当前版本：2.5.0
+当前版本：2.6.0
+  - 2.6.0 本次迭代新增（x +1，实时保存 + 断点恢复）：
+      · 实时状态快照：每轮结束把 context（全量 turns/摘要块/提醒）、
+        长期记忆、统计计数、运行参数原子写入会话目录 state.json；
+        进程被强杀/意外退出后不丢失对话进度；
+      · 断点恢复：新增 Orchestrator.resume_from_state() 从快照重建
+        上下文/记忆/统计，GUI 支持 python gui.py --resume <会话目录>
+        启动即恢复历史渲染并从 last_turn+1 轮自动续跑；
+      · Journal(resume=True) 续写模式：不覆盖已有 transcript、
+        seq 从既有事件流续号、事件流写入 resume 标记；
+      · RunStats.restore / LongMemory.restore / ConversationContext
+        .restore_state 全量重建支持（含调用次数/失败数、started_at
+        前移模拟已运行时长）。
+  - 2.5.1 本次迭代修改（y +1，2 项修复）：
+      · GUI 全量渲染瀑布修复：对话区只渲染最近 24 个片段 + 300ms
+        流式节流 + try/finally 冻结标志保护，压缩比 46.8x；
+      · 看门狗依赖 psutil（缺失时 find_target 恒空导致无限拉起堆积）。
   - 2.5.0 本次迭代新增（x +1，并行化提速）：
       · 历史摘要后台异步化：摘要模型调用不再阻塞主循环（原在轮次边界同步插队 60-90s），
         改为独立后台线程 + 独立客户端，B 回答期间完成，主循环几乎无感知；
@@ -28,7 +44,7 @@
 """
 
 APP_NAME = "大模型对话博弈系统 v2"
-VERSION = "2.5.1"
+VERSION = "2.6.0"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 

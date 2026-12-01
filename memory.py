@@ -476,6 +476,73 @@ class LongMemory:
                 "last_reminder_turn": self._last_reminder_turn,
             }
 
+    def restore(self, data: dict[str, Any]) -> None:
+        """从 export() 结果重建记忆对象（v2.6.0 断点恢复用）。"""
+        with self._lock:
+            self.topic = str(data.get("topic") or "")
+            keys = data.get("topic_keys") or []
+            self._topic_keys = [str(k) for k in keys if k]
+
+            self._arguments = defaultdict(dict)
+            for a in data.get("arguments") or []:
+                try:
+                    entry = ArgumentEntry(
+                        speaker=str(a.get("speaker", "")).upper(),
+                        topic_key=str(a.get("topic_key", "综合")),
+                        claim=str(a.get("claim", "")),
+                        history=list(a.get("history") or []),
+                        first_turn=int(a.get("first_turn", 0)),
+                        last_turn=int(a.get("last_turn", 0)),
+                        mentions=int(a.get("mentions", 0)),
+                    )
+                    if entry.speaker and entry.claim:
+                        self._arguments[entry.speaker][entry.topic_key] = entry
+                except (TypeError, ValueError):
+                    pass
+
+            self._consensus = defaultdict(list)
+            for c in data.get("consensus") or []:
+                try:
+                    self._consensus[str(c.get("topic_key", "综合"))].append(
+                        ConsensusEntry(
+                            topic_key=str(c.get("topic_key", "综合")),
+                            statement=str(c.get("statement", "")),
+                            turn=int(c.get("turn", 0)),
+                        )
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+            self._conflicts = []
+            for c in data.get("conflicts") or []:
+                try:
+                    self._conflicts.append(
+                        ConflictEntry(
+                            speaker=str(c.get("speaker", "")),
+                            description=str(c.get("description", "")),
+                            turn=int(c.get("turn", 0)),
+                            severity=str(c.get("severity", "medium")),
+                        )
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+            self._checkpoints = {}
+            for c in data.get("checkpoints") or []:
+                try:
+                    cp = Checkpoint(
+                        block_idx=int(c.get("block_idx", 0)),
+                        turn_range=str(c.get("turn_range", "")),
+                        summary=str(c.get("summary", "")),
+                    )
+                    if cp.summary:
+                        self._checkpoints[cp.block_idx] = cp
+                except (TypeError, ValueError):
+                    pass
+
+            self._last_reminder = str(data.get("last_reminder") or "")
+            self._last_reminder_turn = int(data.get("last_reminder_turn") or 0)
+
 
 # --------------------------------------------------------------------------
 # 工具

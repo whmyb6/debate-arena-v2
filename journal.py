@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,13 @@ from models import (
 class Journal:
     """一场会话的日志记录器。线程安全。"""
 
-    def __init__(self, session_dir: Path, config: SessionConfig) -> None:
+    def __init__(
+        self,
+        session_dir: Path,
+        config: SessionConfig,
+        *,
+        resume: bool = False,
+    ) -> None:
         self.session_dir = Path(session_dir)
         self.prompts_dir = self.session_dir / "prompts"
         self.events_path = self.session_dir / "events.jsonl"
@@ -49,7 +56,36 @@ class Journal:
         self.session_dir.mkdir(parents=True, exist_ok=True)
         self.prompts_dir.mkdir(parents=True, exist_ok=True)
         self._write_session_snapshot(config)
-        self._init_transcript(config)
+        if resume and self.transcript_path.exists():
+            # 断点续跑：保留已有 transcript，序列号从既有日志续接，
+            # 避免覆盖历史对话正文。
+            self._seq = self._recover_last_seq()
+            self._append_event({
+                "type": "resume",
+                "timestamp": datetime.now(timezone.utc).astimezone().isoformat(),
+                "from": "state.json",
+            })
+        else:
+            self._init_transcript(config)
+
+    def _recover_last_seq(self) -> int:
+        """从既有事件流中找回最后已用的 seq（断点续跑时续号）。"""
+        last = 0
+        if not self.events_path.exists():
+            return 0
+        try:
+            with self.events_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    seq = item.get("seq")
+                    if isinstance(seq, int) and seq > last:
+                        last = seq
+        except OSError:
+            return 0
+        return last
 
     # -- 初始化 ------------------------------------------------------------
 
@@ -285,6 +321,63 @@ class Journal:
         with self._lock:
             with self.events_path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
+
+    # -- 运行时状态快照（v2.6.0 实时保存 + 断点恢复） ---------------------
+
+    STATE_FILE = "state.json"
+
+    def save_runtime_state(
+        self,
+        *,
+        last_turn: int,
+        stats_snapshot: dict[str, Any] | None = None,
+        memory_export: dict[str, Any] | None = None,
+        context_export: dict[str, Any] | None = None,
+        c_reminder: str = "",
+        mode: str = "",
+        config_snapshot: dict[str, Any] | None = None,
+    ) -> None:
+        """把运行时状态原子写入会话目录 state.json。
+
+        每轮结束 / 每次 C 判定后调用（实时保存）：即使程序被强杀，
+        重启后也能从 state.json 恢复到中断前状态。
+
+        context_export：ConversationContext.export_state() 的结果
+        （全量 turns + 摘要块 + reminder + topic + mode）。
+        config_snapshot：脱敏版配置快照（config.to_dict(mask=True)），
+        恢复时用于还原运行期热更新参数（窗口/预算/摘要间隔等）。
+        """
+        payload = {
+            "saved_at": datetime.now(timezone.utc).astimezone().isoformat(),
+            "last_turn": int(last_turn or 0),
+            "stats": stats_snapshot or {},
+            "memory": memory_export or {},
+            "context": context_export or {},
+            "c_reminder": c_reminder or "",
+            "mode": mode or self.mode.value if hasattr(self.mode, "value") else mode or "",
+            "config": config_snapshot or {},
+        }
+        tmp = self.session_dir / (self.STATE_FILE + ".tmp")
+        final = self.session_dir / self.STATE_FILE
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp.replace(final)  # 原子替换：避免写一半崩溃产生损坏文件
+        except OSError:
+            # 快照失败不阻断主流程；日志目录磁盘满时事件流照常工作。
+            pass
+
+    def load_runtime_state(self) -> dict[str, Any]:
+        """读取最近一次运行时快照；无快照或损坏返回 {}。"""
+        path = self.session_dir / self.STATE_FILE
+        if not path.exists():
+            return {}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
 
     def _append_transcript_call(self, record: LlmCallRecord) -> None:
         mode = self.mode

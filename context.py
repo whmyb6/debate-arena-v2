@@ -132,6 +132,59 @@ class ConversationContext:
         with self._lock:
             return len(self._turns)
 
+    # -- 运行时状态导出/恢复（v2.6.0 断点恢复） ---------------------------
+
+    def export_state(self) -> dict[str, Any]:
+        """导出可重建上下文的最小状态（turns + 摘要块 + 提醒）。"""
+        with self._lock:
+            return {
+                "turns": [t.to_dict() for t in self._turns],
+                "summary_blocks": dict(self._summary_blocks),
+                "c_reminder": self._c_reminder,
+                "topic": self.topic,
+                "mode": self.mode.value if hasattr(self.mode, "value") else str(self.mode),
+            }
+
+    def restore_state(self, data: dict[str, Any]) -> None:
+        """从 export_state 结果重建上下文（断点恢复用）。"""
+        with self._lock:
+            # Turns
+            turns_raw = data.get("turns") or []
+            turns = []
+            for t in turns_raw:
+                if isinstance(t, Turn):
+                    turns.append(t)
+                    continue
+                tt = Turn(
+                    index=int(t.get("index", 0)),
+                    question=str(t.get("question", "")),
+                    answer=str(t.get("answer", "")),
+                    failed=bool(t.get("failed", False)),
+                    error=str(t.get("error", "")),
+                )
+                turns.append(tt)
+            self._turns = turns
+            self._refresh_chars_cache()
+            # 摘要块
+            blocks = data.get("summary_blocks") or {}
+            if isinstance(blocks, dict):
+                self._summary_blocks = {
+                    int(k): str(v) for k, v in blocks.items() if str(v)
+                }
+            # C 提醒
+            if data.get("c_reminder"):
+                self._c_reminder = str(data["c_reminder"])
+            # 主题
+            if data.get("topic"):
+                self.topic = str(data["topic"])
+            # 运行模式（debate / brainstorm）
+            mode_val = data.get("mode")
+            if mode_val:
+                try:
+                    self.mode = DebateMode(mode_val)
+                except (ValueError, TypeError):
+                    self.mode = DebateMode.DEBATE
+
     @property
     def all_turns(self) -> list[Turn]:
         with self._lock:

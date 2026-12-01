@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 _CHARS_PER_TOKEN = 1.6
 
@@ -130,6 +131,9 @@ class RunStats:
             return {
                 "elapsed": format_duration(self.elapsed_seconds),
                 "elapsed_seconds": self.elapsed_seconds,
+                #: 断点恢复所需：记录"已运行时长"而非实时推算值。
+                #: restore 后 elapsed 从该值继续累计（不把停机时间算进去）。
+                "elapsed_running_seconds": self.elapsed_seconds,
                 "turns_completed": self.turns_completed,
                 "turns_failed": self.turns_failed,
                 "turns_interrupted": self.turns_interrupted,
@@ -144,5 +148,47 @@ class RunStats:
                 "b_completion": self.b.completion_tokens,
                 "c_prompt": self.c.prompt_tokens,
                 "c_completion": self.c.completion_tokens,
+                #: 调用次数 / 失败次数（断点恢复后界面统计不归零）
+                "a_calls": self.a.calls,
+                "a_failures": self.a.failures,
+                "b_calls": self.b.calls,
+                "b_failures": self.b.failures,
+                "c_calls": self.c.calls,
+                "c_failures": self.c.failures,
                 "estimated": self.a.estimated or self.b.estimated or self.c.estimated,
             }
+
+    def restore(self, data: dict[str, Any] | None) -> None:
+        """从 snapshot() 结果重建统计（v2.6.0 断点恢复用）。
+
+        注意：snapshot 中的 elapsed 是"格式串"，断点恢复到当时时刻；
+        通过 started_at 前移模拟"已运行时长"，使 elapsed_seconds 兼容。
+        没有快照（全新会话）时维持默认 0 值。
+        """
+        if not data:
+            return
+        with self._lock:
+            self.turns_completed = int(data.get("turns_completed", 0))
+            self.turns_failed = int(data.get("turns_failed", 0))
+            self.turns_interrupted = int(data.get("turns_interrupted", 0))
+            self.judgements = int(data.get("judgements", 0))
+
+            def _usage(key: str) -> SpeakerUsage:
+                return SpeakerUsage(
+                    prompt_tokens=int(data.get(f"{key}_prompt", 0)),
+                    completion_tokens=int(data.get(f"{key}_completion", 0)),
+                    calls=int(data.get(f"{key}_calls", 0)),
+                    failures=int(data.get(f"{key}_failures", 0)),
+                    estimated=bool(data.get("estimated", False)),
+                )
+
+            self.a = _usage("a")
+            self.b = _usage("b")
+            self.c = _usage("c")
+            # 已运行时长恢复：把 started_at 前移至 (now - elapsed_running_seconds)，
+            # 之后 elapsed_seconds 会自然地从该点继续累计。
+            run_secs = float(data.get("elapsed_running_seconds", 0) or 0)
+            if run_secs > 0:
+                self.started_at = time.time() - run_secs
+            elif self.started_at is None:
+                self.started_at = time.time()

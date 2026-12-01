@@ -823,6 +823,94 @@ class MainWindow(QMainWindow):
         self._set_running_state(RunState.RUNNING)
         self.status.showMessage("对话进行中…")
 
+    def _load_resume(self, prompt_dir: str) -> None:
+        """从指定会话目录的 state.json 恢复（--resume 入口）。
+
+        恢复成功后：清空界面缓存、重建历史渲染、编排器自动从
+        快照的 last_turn+1 继续运行。
+        """
+        from orchestrator import Orchestrator
+
+        sdir = Path(prompt_dir)
+        state_path = sdir / "state.json"
+        if not sdir.exists() or not sdir.is_dir():
+            QMessageBox.critical(self, "恢复失败", f"会话目录不存在:\n{sdir}")
+            return
+        if not state_path.exists():
+            QMessageBox.critical(
+                self, "恢复失败",
+                f"会话目录中没有状态快照 state.json（可能从未运行过，"
+                f"或版本过旧不支持断点恢复）:\n{state_path}",
+            )
+            return
+
+        if self.orchestrator is not None and self.orchestrator.is_running:
+            QMessageBox.information(self, "提示", "对话正在进行中，无法同时恢复。")
+            return
+
+        try:
+            orch = Orchestrator.resume_from_state(
+                sdir,
+                on_event=lambda t, p: self.bridge.event.emit(t, p),
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "恢复失败", f"读取状态快照失败:\n{exc}")
+            return
+
+        self.orchestrator = orch
+        cfg = orch.config
+        self.config = cfg
+        self._current_mode = cfg.mode
+        self._history_md.clear()
+        self._history_md_c.clear()
+        self._stream_txt.clear()
+        self._stream_order.clear()
+        self.transcript.clear()
+        self.judge_view.clear()
+        self.lbl_topic_show.setText(
+            f"主题：{cfg.topic}" if cfg.mode is DebateMode.BRAINSTORM else f"辩题：{cfg.topic}"
+        )
+        self._refresh_mode_ui(cfg.mode)
+        self.lbl_estimate.setText("")
+
+        # 恢复历史正文
+        turns = orch.ctx.all_turns
+        n_restored = 0
+        for t in turns:
+            if t.failed:
+                continue
+            if (t.question or "").strip():
+                self._append_message(
+                    Speaker.A.value, t.index, t.question,
+                )
+                n_restored += 1
+            if (t.answer or "").strip():
+                self._append_message(
+                    Speaker.B.value, t.index, t.answer,
+                )
+                n_restored += 1
+        # 恢复 C 判定记录（从 memory/checkpoints 无法还原 reminder 全文，
+        # 但 events.jsonl 中的 judge 事件可回放——此处用统计作摘要展示）
+        if orch.stats.judgements:
+            self._append_system(
+                f"已从断点恢复会话：{n_restored} 条 A/B 发言、"
+                f"C 判定 {orch.stats.judgements} 次。"
+            )
+
+        self.lbl_logdir.setText(f"日志：{orch.session_dir}")
+        self._append_system(
+            f"已从断点恢复（v{VERSION} · {cfg.mode.label}模式），"
+            f"历史 {len(turns)} 轮，即将从第 {len(turns) + 1} 轮继续。"
+        )
+        # 立即刷新统计（快照已恢复，无需等待内部推送）
+        try:
+            self._apply_stats(orch.stats.snapshot())
+        except Exception:
+            pass
+        orch.start()
+        self._set_running_state(RunState.RUNNING)
+        self.status.showMessage("断点恢复完成，对话继续中…")
+
     def _on_stop(self) -> None:
         if self.orchestrator is None:
             return
@@ -1325,11 +1413,19 @@ class MainWindow(QMainWindow):
 
 def run_app() -> int:
     auto_start = "--auto-start" in sys.argv
+    # 断点恢复：--resume <会话目录>，从该会话的 state.json 恢复上下文后续跑
+    resume_dir = None
+    if "--resume" in sys.argv:
+        idx = sys.argv.index("--resume")
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1] and not sys.argv[idx + 1].startswith("--"):
+            resume_dir = sys.argv[idx + 1]
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyleSheet(STYLE + STATS_STYLE)
     win = MainWindow()
     win.show()
-    if auto_start:
+    if resume_dir:
+        QTimer.singleShot(500, lambda: win._load_resume(prompt_dir=resume_dir))
+    elif auto_start:
         QTimer.singleShot(800, win._on_start)
     return app.exec()
 

@@ -164,7 +164,10 @@ class Orchestrator:
         self._consecutive_failures = 0
         self._auto_pause = False
         self._recover_check_at = 0.0
-        self.stats.start()
+        # v2.6.0：断点恢复场景严禁重置统计（restore 已把 started_at 前移
+        # 以续算已运行时长）；仅全新会话才初始化统计。
+        if self.stats.started_at is None:
+            self.stats.start()
         self._thread = threading.Thread(
             target=self._run_loop, name="debate-orchestrator-v2", daemon=True
         )
@@ -249,6 +252,119 @@ class Orchestrator:
         except Exception:
             pass
 
+    # -- 运行时状态快照 / 断点恢复（v2.6.0） ------------------------------
+
+    def _persist_runtime_state(self, *, last_turn: int) -> None:
+        """把当前所有运行时状态原子写入会话目录 state.json（实时保存）。
+
+        每轮结束 / 每次 C 判定后调用。之后即使进程被强杀，重启时
+        可通过 resume_from_state() 恢复上下文、记忆与统计后继续。
+        写盘失败不阻断主流程（下一轮会再次尝试）。
+        """
+        try:
+            ctx_export = self.ctx.export_state()
+            self.journal.save_runtime_state(
+                last_turn=int(last_turn or 0),
+                stats_snapshot=self.stats.snapshot(),
+                memory_export=self.memory.export() if self.config.memory_enabled else {},
+                context_export=ctx_export,
+                c_reminder=ctx_export.get("c_reminder", ""),
+                mode=self.config.mode.value,
+                config_snapshot=self.config.to_dict(mask=True),
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    def resume_from_state(
+        cls,
+        session_dir: str | Path,
+        *,
+        config: SessionConfig | None = None,
+        on_event: EventCallback | None = None,
+        log_root: Path | None = None,
+    ) -> "Orchestrator":
+        """从已落盘的 state.json 快照重建编排器（断点恢复入口）。
+
+        流程：
+        1. 读取快照（无快照/损坏 → 等价于新建会话）；
+        2. 快照携带 config（mask 脱敏版）时，与调用方传入的 config
+           合并：以传入的 config 为基底，仅嵌套覆盖快照确存的字段；
+           若既无传入也无快照 config，则回退到磁盘 config.json；
+        3. 恢复 context（turns/summary/reminder/topic/mode）、
+           memory（论点/共识/冲突/检查点）、stats（计数/时长）；
+        4. 返回编排器。调用方调用 start() 即从 ctx.total_turns+1 轮继续。
+        """
+        sdir = Path(session_dir)
+        state: dict[str, Any] = {}
+        try:
+            state = json.loads((sdir / "state.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+
+        # ---- 配置解析 ----
+        resolved = config
+        if resolved is None:
+            snap_cfg = state.get("config")
+            if isinstance(snap_cfg, dict) and snap_cfg:
+                try:
+                    resolved = SessionConfig.from_dict(snap_cfg)
+                except Exception:
+                    resolved = None
+            if resolved is None:
+                from config import load_config
+
+                resolved = load_config()
+            # 快照 config 中 api_key 是脱敏的（mask_secret 后不含原值）；
+            # 用磁盘 config 的真实 secret 覆盖，避免恢复后的调用被网关拒绝。
+            try:
+                from config import load_config as _lc
+
+                disk_cfg = _lc()
+                for key in ("speaker_a", "speaker_b", "speaker_c"):
+                    sc = getattr(resolved, key)
+                    dc = getattr(disk_cfg, key)
+                    if sc.base_url == dc.base_url:
+                        sc.api_key = dc.api_key
+                        sc.extra_headers = dict(dc.extra_headers or {})
+            except Exception:
+                pass
+        inst = cls(resolved, on_event=on_event, log_root=log_root)
+
+        # ---- 会话目录对齐：继续写原会话目录（同一场会话） ----
+        if state and sdir.exists():
+            try:
+                inst.session_dir = sdir
+                # 复用原 Journal（resume 模式：不覆盖 transcript，seq 续号）
+                inst.journal = Journal(sdir, resolved, resume=True)
+            except OSError:
+                # 目录不可写时回退到新会话目录（快照已无法续写）
+                pass
+
+        # ---- 恢复 context / memory / stats ----
+        ctx_state = state.get("context")
+        if isinstance(ctx_state, dict):
+            try:
+                inst.ctx.restore_state(ctx_state)
+            except Exception:
+                pass
+        mem_state = state.get("memory")
+        if isinstance(mem_state, dict) and inst.config.memory_enabled:
+            try:
+                inst.memory.restore(mem_state)
+            except Exception:
+                pass
+        stats_state = state.get("stats")
+        if isinstance(stats_state, dict):
+            try:
+                inst.stats.restore(stats_state)
+            except Exception:
+                pass
+
+        # last_turn / 判定计数与快照对齐（GUI 的 resume 调用 start 即续跑）
+        inst._judgement_count = int(inst.stats.judgements)
+        return inst
+
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -281,11 +397,21 @@ class Orchestrator:
             )
         })
 
-        # 头脑风暴模式：开场由 C 出题并给出引导框架
-        if self.is_brainstorm:
+        # 断点续跑：若已恢复历史轮次，从下一轮开始（不重放旧轮）。
+        # 新会话时 ctx.total_turns == 0，与旧行为一致。
+        resumed_turns = self.ctx.total_turns
+        # 头脑风暴开场 C 出题：仅新会话执行一次；断点恢复后不再重复。
+        if self.is_brainstorm and resumed_turns == 0:
             self._kickoff()
 
-        turn_index = 0
+        turn_index = resumed_turns
+        if resumed_turns:
+            self._emit("log", {
+                "message": (
+                    f"已从断点恢复：会话共 {resumed_turns} 轮，"
+                    f"即将从第 {resumed_turns + 1} 轮继续。"
+                )
+            })
         try:
             while not self._stop_event.is_set():
                 # C 评估线程收敛检查（P2-15）：上一轮异步 C 若仍在跑，
@@ -553,6 +679,12 @@ class Orchestrator:
 
         # C 评估（每 judge_interval 轮）
         self._judge_if_due(turn_index)
+
+        # 实时保存：每轮结束即把运行时状态原子写盘（v2.6.0 断点恢复）。
+        # C 评估若与本轮同批，则评估线程完成前此快照可能不含最新 C 记忆；
+        # 下一次 C 判定轮的快照会补齐——恢复仅丢失"最后一批评估增量"，
+        # 对话正文与轮次数绝不少。
+        self._persist_runtime_state(last_turn=turn_index)
 
         self._emit("turn_done", {"turn": turn_index, "failed": turn.failed})
         self._emit("stats", self.stats.snapshot())
