@@ -124,6 +124,14 @@ ul, ol { margin: 4px 0; padding-left: 24px; }
 hr { border: none; border-top: 1px solid #2c313a; margin: 8px 0; }
 """
 
+#: 对话区窗口化渲染参数（v2.5.1 修复“对话空白/界面假死”）
+#: 全量 setMarkdown 渲染 813K 字符实测 400-600ms，流式高频 delta 触发渲染瀑布
+#: 会占满 UI 线程。窗口化：只把最近 MAX_VISIBLE_BLOCKS 个片段交给引擎渲染，
+#: 早前的片段以纯文本占位符折叠（保留可见性），避免 document 无限膨胀。
+MAX_VISIBLE_BLOCKS = 24
+#: 流式节流：50ms 每次 setMarkdown 依然太密集，放宽到 300ms 批量合并
+STREAM_RENDER_INTERVAL_MS = 300
+
 #: C 角色区 Markdown 渲染的深色暖色 CSS
 MD_STYLE_SHEET_C = """
 h1, h2, h3, h4 { color: #f7f1e3; font-weight: 600; }
@@ -495,14 +503,15 @@ class MainWindow(QMainWindow):
         self._history_md_c: list[str] = []    # 已定稿的 C 判定 Markdown 片段
         self._stream_txt: dict[str, str] = {} # speaker -> 流式中累积文本
         self._stream_order: list[str] = []    # 流式片段出现顺序（A/B 交错保持）
-        #: 流式节流渲染定时器（v2.4.2 防闪动）：SSE 高频 chunk 合并为 ~50ms 批量重渲染
+        #: 流式节流渲染定时器（v2.4.2 防闪动 → v2.5.1 放宽到 300ms 防渲染瀑布）：
+        #: SSE 高频 chunk 合并为 ~300ms 批量重渲染，避免每个 chunk 都全量 setMarkdown
         self._render_timer_t = QTimer(self)
         self._render_timer_t.setSingleShot(True)
-        self._render_timer_t.setInterval(50)
+        self._render_timer_t.setInterval(STREAM_RENDER_INTERVAL_MS)
         self._render_timer_t.timeout.connect(self._render_transcript)
         self._render_timer_j = QTimer(self)
         self._render_timer_j.setSingleShot(True)
-        self._render_timer_j.setInterval(50)
+        self._render_timer_j.setInterval(STREAM_RENDER_INTERVAL_MS)
         self._render_timer_j.timeout.connect(self._render_judge)
         #: 是否正在流式渲染（用于渲染期间冻结视口防闪烁）
         self._render_frozen = False
@@ -956,6 +965,10 @@ class MainWindow(QMainWindow):
           保证新内容实时可见（用户无需手动滚动）；
         - 定稿/非流式（streaming=False）：若勾选「自动滚动」则滚到底，
           否则保持原有滚动比例。
+
+        v2.5.1：frozen 标志用 try/finally 保护，任何异常都不会把
+        _render_frozen 卡死为 True（此前某次渲染抛错会永久冻结视口，
+        表现为对话区“空白/不刷新”）。
         """
         sb = widget.verticalScrollBar()
         maxv = sb.maximum()
@@ -965,30 +978,53 @@ class MainWindow(QMainWindow):
             widget.setUpdatesEnabled(False)
             self._render_frozen = True
             frozen = True
-        widget.setMarkdown(markdown or "")
-        if streaming or self.chk_autoscroll.isChecked():
-            sb.setValue(sb.maximum())
-        else:
-            nv = int(sb.maximum() * ratio) if sb.maximum() > 0 else 0
-            sb.setValue(nv)
-        if frozen:
-            widget.setUpdatesEnabled(True)
-            widget.viewport().update()
-            self._render_frozen = False
+        try:
+            widget.setMarkdown(markdown or "")
+            if streaming or self.chk_autoscroll.isChecked():
+                sb.setValue(sb.maximum())
+            else:
+                nv = int(sb.maximum() * ratio) if sb.maximum() > 0 else 0
+                sb.setValue(nv)
+        finally:
+            if frozen:
+                widget.setUpdatesEnabled(True)
+                widget.viewport().update()
+                self._render_frozen = False
 
     def _render_transcript(self) -> None:
         """全量重渲染主对话区（A/B 消息 + 流式中文本）。
 
         顺序由片段队列保证；流式片段引用 _stream_txt 的最新累积文本。
+
+        v2.5.1 窗口化：只把最近 MAX_VISIBLE_BLOCKS 个片段交给引擎渲染，
+        更早的历史片段折叠成单行占位符（count 行），避免全量 document
+        无限膨胀导致的渲染瀑布（400-600ms/次）占满 UI 线程。
         """
-        parts = list(self._history_md)
+        parts_all = list(self._history_md)
+        total = len(parts_all)
+        # 取窗口内的片段（保留最近 MAX_VISIBLE_BLOCKS 个定稿消息 + 流式中片段）
+        visible = list(parts_all[-MAX_VISIBLE_BLOCKS:])
         # 流式中片段（按 _stream_order 顺序追加，保持 A/B 交错顺序）
         for k in self._stream_order:
             if k in self._stream_txt:
-                parts.append(self._fmt_stream_message(k, self._stream_txt[k]))
-        md = "\n\n---\n\n".join(parts)
+                visible.append(self._fmt_stream_message(k, self._stream_txt[k]))
+        if total > MAX_VISIBLE_BLOCKS:
+            hidden = total - MAX_VISIBLE_BLOCKS
+            head = (
+                f'<span style="color:#8b95a3; font-size:12px;">'
+                f'〔折叠历史 · 第 1～{hidden} 条片段 · 共 {total} 条 · '
+                f'可在运行目录 logs/…/transcript.md 查看完整记录〕</span>'
+            )
+            md = head + "\n\n---\n\n" + "\n\n---\n\n".join(visible)
+        else:
+            md = "\n\n---\n\n".join(visible)
         streaming = bool(self._stream_txt)
         self._apply_full_render(self.transcript, md, streaming=streaming)
+
+        # 窗口收缩时把滚动条最后一次拉到底（定稿消息后自动到底）
+        if streaming or self.chk_autoscroll.isChecked():
+            self.transcript.verticalScrollBar().setValue(
+                self.transcript.verticalScrollBar().maximum())
 
     def _fmt_stream_message(self, speaker: str, text: str) -> str:
         """流式中的 A/B 消息：带「流式输出中」标记的 Markdown 片段（真实轮次未知，
@@ -1007,8 +1043,23 @@ class MainWindow(QMainWindow):
         )
 
     def _render_judge(self) -> None:
-        """全量重渲染 C 角色区（暖色背景，判定/证据/矛盾/提醒）。"""
-        md = "\n\n---\n\n".join(self._history_md_c)
+        """全量重渲染 C 角色区（暖色背景，判定/证据/矛盾/提醒）。
+
+        v2.5.1：同样窗口化（保留最近 MAX_VISIBLE_BLOCKS 条判定），
+        防止 C 区 document 无限膨胀拖慢渲染。
+        """
+        segs = list(self._history_md_c)
+        folded_head = ""
+        if len(segs) > MAX_VISIBLE_BLOCKS:
+            hidden = len(segs) - MAX_VISIBLE_BLOCKS
+            folded_head = (
+                f'<span style="color:#a89a7c; font-size:12px;">'
+                f'〔折叠历史 · 前 {hidden} 条判定已折叠〕</span>'
+            )
+            segs = segs[-MAX_VISIBLE_BLOCKS:]
+        md = "\n\n---\n\n".join(segs)
+        if folded_head:
+            md = folded_head + "\n\n---\n\n" + md
         stream = self._stream_txt.get(Speaker.C.value)
         if stream:
             c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
