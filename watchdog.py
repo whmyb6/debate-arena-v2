@@ -93,8 +93,22 @@ def last_event_mtime(project: Path) -> float | None:
 
 
 def spawn(project: Path, pythonw: Path, logger: logging.Logger) -> bool:
-    """拉起 V2 无头会话，脱离当前进程组（防宿主回收）。"""
-    cmd = [str(pythonw), ENTRY, "--auto-start"]
+    """拉起 V2 无头会话，脱离当前进程组（防宿主回收）。
+
+    v2.6.0：若最新会话目录存在 state.json（有实时保存的断点），
+    则带 `--resume <目录>` 拉起，进程崩溃/被杀重启后自动恢复到
+    中断前状态并从 last_turn+1 续跑；否则普通 `--auto-start` 新会话。
+    """
+    resume_dir = latest_session_dir(project)
+    cmd = [str(pythonw), ENTRY]
+    if resume_dir is not None and (resume_dir / "state.json").exists():
+        cmd += ["--resume", str(resume_dir)]
+        logger.info(
+            "检测到断点快照 state.json（%s），将以 --resume 拉起。",
+            resume_dir / "state.json",
+        )
+    else:
+        cmd += ["--auto-start"]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP
     if hasattr(subprocess, "DETACHED_PROCESS"):  # Windows
         flags |= subprocess.DETACHED_PROCESS
