@@ -28,7 +28,7 @@
 """
 
 APP_NAME = "大模型对话博弈系统 v2"
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 
