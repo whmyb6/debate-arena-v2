@@ -174,28 +174,47 @@ def load_secrets() -> dict[str, str]:
 # 配置读写
 # --------------------------------------------------------------------------
 
-def save_config(config: SessionConfig, *, include_secrets: bool = True) -> bool:
+def save_config(
+    config: SessionConfig,
+    *,
+    include_secrets: bool = True,
+    path: Path | str | None = None,
+) -> bool:
+    """保存配置到指定路径（默认全局 config.json）。
+
+    R6 会话隔离：子任务可以把独立配置写到自己 runner_logs/<task_id>/config.json，
+    避免多会话共享一个全局 config.json 互相覆盖主题/参数。
+    """
+    target = Path(path) if path else CONFIG_PATH
     try:
         data = config.to_dict(mask=True)
-        CONFIG_PATH.write_text(
+        target.write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     except OSError:
         return False
-    if include_secrets:
+    if include_secrets and not path:
+        # 密钥仍存全局 secrets.dat（本机用户级），子任务配置不落明文密钥
         save_secrets(config)
     return True
 
 
-def load_config() -> SessionConfig:
+def load_config(path: Path | str | None = None) -> SessionConfig:
+    """读取配置；path 为空读全局 config.json，否则读指定独立配置文件。
+
+    R6 会话隔离：子任务带 --config <runner_logs/<id>/config.json> 启动时，
+    只读取该任务自己的配置（从全局复制而来，topic 换成了任务主题），
+    不再读/写全局 config.json，杜绝多任务互踩。
+    """
+    cfg_path = Path(path) if path else CONFIG_PATH
     config = SessionConfig()
-    if CONFIG_PATH.exists():
+    if cfg_path.exists():
         try:
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
             config = SessionConfig.from_dict(raw)
         except (OSError, json.JSONDecodeError):
             config = SessionConfig()
-
+    # 密钥：子任务配置只存脱敏值，真实密钥统一从全局 secrets.dat 还原
     secrets = load_secrets()
     for key, attr in (("a", "speaker_a"), ("b", "speaker_b"), ("c", "speaker_c")):
         if secrets.get(key):

@@ -11,6 +11,7 @@ v2.4.0 变更：
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import sys
@@ -488,14 +489,23 @@ class StatCard(QWidget):
 class MainWindow(QMainWindow):
     """对话博弈系统主窗口（v2 增强版）。"""
 
+    #: 窗口标题覆盖（--window-title，管理器子任务场景：标题=任务名）
+    WINDOW_TITLE_OVERRIDE: str | None = None
+    #: R6 会话隔离：--config 预先加载的子任务独立配置（无则 None）
+    _CLI_CONFIG: "SessionConfig | None" = None
+
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"大模型对话博弈系统 {full_title()} | Tri-LLM Arena (A/B/C · 辩论/头脑风暴)")
+        title = (self.WINDOW_TITLE_OVERRIDE
+                 or f"大模型对话博弈系统 {full_title()} | Tri-LLM Arena (A/B/C · 辩论/头脑风暴)")
+        self.setWindowTitle(title)
         self.resize(1500, 960)
 
         self.autosave_on_start = True
 
-        self.config = load_config()
+        self.config = (self._CLI_CONFIG.copy() if self._CLI_CONFIG is not None
+                       else load_config())
+        self._config_path = None  # R6：子任务独立配置路径（保存时写回该文件，不碰全局）
         self.orchestrator = None
         self._current_mode: DebateMode = self.config.mode
         #: 自定义 Markdown 渲染状态（v2.4.0 全量流式重渲染）
@@ -741,6 +751,35 @@ class MainWindow(QMainWindow):
 
     # -- 设置窗口 ----------------------------------------------------------
 
+    def apply_cli_config(self, *, topic: str | None = None,
+                         mode: str | None = None,
+                         log_root: str | None = None) -> None:
+        """应用命令行传入的配置（管理器子任务场景）。
+
+        - topic：覆盖主题（界面显示同步）
+        - mode：覆盖模式（debate/brainstorm）
+        - log_root：会话日志根目录（每个子任务独立，避免并发写互相干扰）
+        """
+        cfg = self.collect_config()
+        if topic:
+            cfg.topic = topic
+        if mode:
+            from models import DebateMode
+            try:
+                cfg.mode = DebateMode(mode)
+            except ValueError:
+                pass
+        if log_root:
+            cfg.log_root = log_root
+        self.config = cfg
+        self._current_mode = cfg.mode
+        self._refresh_mode_ui(cfg.mode)
+        self.lbl_topic_show.setText(
+            f"主题：{cfg.topic}" if cfg.mode is DebateMode.BRAINSTORM else f"辩题：{cfg.topic}"
+        )
+        self.lbl_topic_side.setText(cfg.topic or "（未设置）")
+        self.status.showMessage(f"已加载子任务配置：{cfg.topic}")
+
     def _on_open_settings(self) -> None:
         """打开设置窗口；保存后更新 self.config 并落盘。"""
         if self.orchestrator is not None and self.orchestrator.is_running:
@@ -754,7 +793,7 @@ class MainWindow(QMainWindow):
             self.config = new_cfg
             self._current_mode = new_cfg.mode
             if self.autosave_on_start:
-                save_config(new_cfg)
+                save_config(new_cfg, path=self._config_path or None)
             self._refresh_mode_ui(new_cfg.mode)
             self.status.showMessage("设置已保存并生效（下次启动会话使用新配置）")
 
@@ -805,6 +844,7 @@ class MainWindow(QMainWindow):
             self.orchestrator = Orchestrator(
                 cfg,
                 on_event=lambda t, p: self.bridge.event.emit(t, p),
+                log_root=Path(cfg.log_root) if cfg.log_root else None,
             )
         except OSError as exc:
             self.orchestrator = None
@@ -951,13 +991,18 @@ class MainWindow(QMainWindow):
 
     def _on_save_config(self) -> None:
         cfg = self.collect_config()
-        if save_config(cfg):
-            self.status.showMessage("配置已保存（密钥本机加密存储，配置文件内脱敏）")
+        # R6：子任务（--config 独立配置）保存写回独立文件，不触碰全局 config.json
+        target = self._config_path or None
+        if save_config(cfg, path=target):
+            self.status.showMessage(
+                "配置已保存（密钥本机加密存储，配置文件内脱敏）"
+                + (f"\n独立配置：{self._config_path}" if self._config_path else "")
+            )
         else:
             QMessageBox.warning(self, "保存失败", "配置写入失败，请检查目录权限。")
 
     def _on_load_config(self) -> None:
-        cfg = load_config()
+        cfg = load_config(self._config_path or None)
         self.config = cfg
         self._load_config_into_ui()
         self.status.showMessage("已加载已保存的配置")
@@ -1027,19 +1072,19 @@ class MainWindow(QMainWindow):
         """
         mode = self._current_mode
         if speaker == Speaker.A.value:
-            name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff", "#7db3ff"
+            name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#9cc8ff", "#a8d4ff"
         elif speaker == Speaker.B.value:
-            name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a", "#8ce3a8"
+            name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#8fe0a8", "#a8ecc0"
         else:
             name, color, ts_color = SpeakerRole.label(Speaker.C, mode) + " C", "#e0a84c", "#e8c078"
         ts = ts or self._now()
         # 正文文字亮色：A 浅蓝 / B 浅绿 / C 金色
-        body_color = {"A": "#8ecbff", "B": "#9ce7b5"}.get(speaker, "#e8c078")
+        body_color = {"A": "#c4e6ff", "B": "#d2f5dd"}.get(speaker, "#f0d9a8")  # v2.6.1 提亮：深底对比度不足修复
         body = self._colorize_body(text, body_color)
         return (
             f'<span style="color:{color}; font-weight:700;">{name}</span>'
             f'<span style="color:{ts_color}; font-size:11px;">　🕐 {ts}</span>'
-            f'<span style="color:#6b7686;">　第 {turn} 轮</span>\n\n{body}'
+            f'<span style="color:#8a96a8;">　第 {turn} 轮</span>\n\n{body}'
         )
 
     def _fmt_system(self, text: str) -> str:
@@ -1119,14 +1164,14 @@ class MainWindow(QMainWindow):
         用占位标题，落定时由 _append_message 替换为正式标题）。"""
         mode = self._current_mode
         if speaker == Speaker.A.value:
-            name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#6fa8ff", "#7db3ff"
+            name, color, ts_color = SpeakerRole.label(Speaker.A, mode) + " A", "#9cc8ff", "#a8d4ff"
         else:
-            name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#6fd08a", "#8ce3a8"
-        body_color = {"A": "#8ecbff", "B": "#9ce7b5"}.get(speaker, "#9ce7b5")
+            name, color, ts_color = SpeakerRole.label(Speaker.B, mode) + " B", "#8fe0a8", "#a8ecc0"
+        body_color = {"A": "#c4e6ff", "B": "#d2f5dd"}.get(speaker, "#d2f5dd")  # v2.6.1 提亮
         return (
             f'<span style="color:{color}; font-weight:700;">{name}</span>'
             f'<span style="color:{ts_color}; font-size:11px;">　🕐 {self._now()}</span>'
-            f'<span style="color:#6b7686;">　流式输出中…</span>\n\n'
+            f'<span style="color:#8a96a8;">　流式输出中…</span>\n\n'
             f'{self._colorize_body(text, body_color)}'
         )
 
@@ -1391,7 +1436,29 @@ class MainWindow(QMainWindow):
 
     def _refresh_stats(self) -> None:
         if self.orchestrator is not None and self.orchestrator.is_running:
-            self._apply_stats(self.orchestrator.stats.snapshot())
+            snap = self.orchestrator.stats.snapshot()
+            self._apply_stats(snap)
+            # 实时镜像：把窗口正在显示的 stats 快照落盘到会话目录 live_stats.json。
+            # 多任务管理器据此读取——保证管理器列表显示的 token/轮次 与子任务
+            # 窗口卡片 100% 一致（「以子任务为准」）。原子写（tmp + rename），
+            # 每次刷新（2s）覆盖，管理器 3s 轮询读到的是最新窗口值。
+            try:
+                sdir = self.orchestrator.session_dir
+                if sdir is not None:
+                    payload = {"valid": True, **snap}
+                    tmp = sdir / "live_stats.json.tmp"
+                    dst = sdir / "live_stats.json"
+                    tmp.write_text(
+                        json.dumps(payload, ensure_ascii=False, indent=1),
+                        encoding="utf-8",
+                    )
+                    try:
+                        dst.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    tmp.replace(dst)
+            except Exception:  # noqa: BLE001  写盘失败不影响界面
+                pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.orchestrator is not None and self.orchestrator.is_running:
@@ -1411,18 +1478,105 @@ class MainWindow(QMainWindow):
 # 入口
 # --------------------------------------------------------------------------
 
-def run_app() -> int:
-    auto_start = "--auto-start" in sys.argv
-    # 断点恢复：--resume <会话目录>，从该会话的 state.json 恢复上下文后续跑
-    resume_dir = None
-    if "--resume" in sys.argv:
-        idx = sys.argv.index("--resume")
-        if idx + 1 < len(sys.argv) and sys.argv[idx + 1] and not sys.argv[idx + 1].startswith("--"):
-            resume_dir = sys.argv[idx + 1]
-    app = QApplication.instance() or QApplication(sys.argv)
+def _parse_cli_args(argv: list[str] | None = None) -> dict:
+    """解析命令行参数（管理器拉起独立 v2 实例时使用）。
+
+    返回 dict，包含：
+      resume_dir     --resume <会话目录>（断点恢复，已有）
+      window_title  --window-title <标题>（覆盖窗口标题，管理器设任务名）
+      topic        --topic <主题>（覆盖 config.topic）
+      mode         --mode <debate|brainstorm>（覆盖 config.mode）
+      log_root     --log-root <目录>（会话日志根目录，每子任务独立）
+      config_path  --config <配置文件>（R6：子任务独立配置文件，避免互踩全局 config）
+      auto_start   是否自动开始（--auto-start）
+    """
+    args = list(argv if argv is not None else sys.argv)
+    out: dict = {
+        "resume_dir": None,
+        "window_title": None,
+        "topic": None,
+        "mode": None,
+        "log_root": None,
+        "config_path": None,
+        "auto_start": False,
+    }
+
+    def _next(idx: int, name: str) -> tuple[str, int]:
+        """取 --name 后的值；值不含 -- 前缀。"""
+        if idx + 1 < len(args) and args[idx + 1] and not args[idx + 1].startswith("--"):
+            return args[idx + 1], idx + 2
+        return "", idx + 1
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--resume":
+            out["resume_dir"], i = _next(i, arg)
+            continue
+        if arg == "--window-title":
+            out["window_title"], i = _next(i, arg)
+            continue
+        if arg == "--topic":
+            out["topic"], i = _next(i, arg)
+            continue
+        if arg == "--mode":
+            out["mode"], i = _next(i, arg)
+            continue
+        if arg == "--log-root":
+            out["log_root"], i = _next(i, arg)
+            continue
+        if arg == "--config":
+            out["config_path"], i = _next(i, arg)
+            continue
+        if arg == "--auto-start":
+            out["auto_start"] = True
+        i += 1
+    return out
+
+
+def run_app(argv: list[str] | None = None) -> int:
+    cli = _parse_cli_args(argv)
+    auto_start = cli["auto_start"]
+    resume_dir = cli["resume_dir"]
+
+    app = QApplication.instance() or QApplication(list(argv or sys.argv))
     app.setStyleSheet(STYLE + STATS_STYLE)
+
+    # R6 会话隔离：--config 指向子任务独立配置文件时，先加载它（含真实密钥还原），
+    # 后续 apply_cli_config 在此基础上覆盖 topic/mode/log_root。
+    if cli["config_path"]:
+        try:
+            from config import load_config
+            from pathlib import Path
+            from models import SessionConfig
+            cfg = load_config(cli["config_path"])
+            SessionConfig.__new__  # noqa: B018  保持引用明确
+            MainWindow._CLI_CONFIG = cfg
+        except Exception:  # noqa: BLE001
+            MainWindow._CLI_CONFIG = None
+    else:
+        MainWindow._CLI_CONFIG = None
+
+    # 多实例：--window-title 覆盖窗口标题（管理器子任务名）
+    if cli["window_title"]:
+        MainWindow.WINDOW_TITLE_OVERRIDE = cli["window_title"]
+
     win = MainWindow()
     win.show()
+
+    # R6：记录独立配置路径，后续「保存配置」写回该文件而非全局 config.json
+    if cli["config_path"]:
+        win._config_path = cli["config_path"]
+
+    # 多实例：外部传入 topic/mode/log-root，构造后立即覆盖 config 并应用
+    # （--auto-start 时自动开始；否则显示在界面等用户点击开始）
+    if cli["topic"] or cli["mode"] or cli["log_root"] or cli["config_path"]:
+        win.apply_cli_config(
+            topic=cli["topic"],
+            mode=cli["mode"],
+            log_root=cli["log_root"],
+        )
+
     if resume_dir:
         QTimer.singleShot(500, lambda: win._load_resume(prompt_dir=resume_dir))
     elif auto_start:

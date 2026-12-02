@@ -19,9 +19,14 @@ secrets.dat
 
 # ---- 运行日志与会话数据 ----
 logs/
+runner_logs/
 _test_logs*/
 _dbg_logs/
 *.log
+
+# ---- 版本 bump 自动备份 ----
+*.bak*
+version.py.bak*
 
 # ---- IDE / 系统 ----
 .idea/

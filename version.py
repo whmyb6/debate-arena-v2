@@ -4,7 +4,33 @@
 - y（patch）：每修改一个功能 / 修复一个 bug，y +1；
 - x（minor）：每增加一个新功能，x +1（y 归零）。
 
-当前版本：2.6.0
+当前版本：2.7.0
+  - 2.7.0 本次迭代新增（x +1，多任务管理模块）：
+      · 新增 manager_gui.py「子任务管理」窗口：表格一览任务名/主题/模式/状态/
+        轮次/Token/PID/类型/日志目录，3 秒自动刷新；
+      · 新增 task_runner.py 调度器：信号量并发控制（最大并发 1-8 可调）、
+        waiting/running/finished/error/stopped 五态机、后台调度线程 5 秒轮询；
+      · 子任务=独立进程 headless cli.py + 独立日志目录 runner_logs/<task_id>，
+        互不干扰，支持增删（增=新增主题任务，删=优雅停止后移除）；
+      · 「现有 v2 作为子任务」两种落地：① adopt_existing() 纳管正在运行的
+        v2 主会话（不关闭、不重复拉起，停止时对原 PID 发终止动作）；
+        ② resume_task() 把已落盘断点注册为「可恢复任务」，经 cli.py
+        --resume-session <会话目录> 从 state.json 的 last_turn+1 轮无缝续跑
+        （实测断点 130→131 轮恢复成功，token 15.5M→15.7M）；
+      · tasks.json 持久化任务定义，管理器重启后任务列表不丢；
+      · cli.py 新增 --resume-session 参数（断点恢复无头入口）与 --log-root
+        独立日志目录支持。
+  - 2.6.2 本次迭代修改（y +1，看门狗断点目录选择修复）：
+      · latest_session_dir 改为优先选有 state.json 的可恢复会话目录；
+        此前按目录 mtime 排序，启动失败留下的空壳目录会盖过真实断点，
+        导致 --resume 被跳过、每次都 --auto-start 从零开新会话；
+      · 实测修复后 v2 正确带 --resume 13-55-43_117 恢复（第 25 轮）。
+  - 2.6.1 本次迭代修改（y +1，对话区文字对比度修复）：
+      · A/B 正文色提亮（#8ecbff→#c4e6ff、#9ce7b5→#d2f5dd），
+        深底 #0d0f12 上 WCAG 对比度 11.09:1→14.72:1（A）、13.26:1→16.31:1（B）；
+      · 角色头/时间戳/轮次号同步提亮，轮次号对比度 4.17:1→6.41:1；
+      · 澄清：AB 区文字此前一直在正常渲染（离屏实测内容行 436/520），
+        "空白"误判源于像素分析阈值 over 180 滤掉了深色主题 157-170 亮度的文字。
   - 2.6.0 本次迭代新增（x +1，实时保存 + 断点恢复）：
       · 实时状态快照：每轮结束把 context（全量 turns/摘要块/提醒）、
         长期记忆、统计计数、运行参数原子写入会话目录 state.json；
@@ -44,8 +70,50 @@
 """
 
 APP_NAME = "大模型对话博弈系统 v2"
-VERSION = "2.6.0"
+VERSION = "2.7.1"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
+
+# --------------------------------------------------------------------------
+# 多任务管理模块版本（manager_gui.py / task_runner.py 独立演进）
+# 与 v2 主程序版本解耦：管理器新增/修改功能时在此 +1，不影响主程序版本。
+# 规则：
+#   - patch(y)：修改一个功能 / 修复一个 bug；
+#   - minor(x)：新增一个功能（y 归零）。
+# 当前版本 1.0.1：
+#   - 1.0.1（2026-12-02，评估 R2/R3/R5/R6）：单实例锁、子进程防 Job Object 回收、
+#     poll_once 状态收敛、子任务独立配置隔离；
+#   - 1.0.0 初始版：多任务管理模块（manager_gui + task_runner）独立版本号，
+#     tasks.json 引入 schema_version + manager_version 版本控制字段；
+#     窗口标题/界面显示管理器版本。
+# --------------------------------------------------------------------------
+MANAGER_VERSION = "1.0.1"
+MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
+    int(p) for p in MANAGER_VERSION.split(".")
+)
+#: tasks.json 持久化格式版本（数据结构变化时 +1；不兼容变更才需要迁移）
+TASKS_SCHEMA_VERSION = 1
+
+
+def manager_version_string() -> str:
+    """管理器版本号，形如 v1.0.0。"""
+    return f"v{MANAGER_VERSION}"
+
+
+def manager_full_title() -> str:
+    """管理器窗口标题用：Tri-LLM Arena · 多任务管理器 v1.0.0。"""
+    return f"Tri-LLM Arena · 多任务管理器 {manager_version_string()}"
+
+
+def bump_manager(segment: str = "patch") -> str:
+    """按规则生成下一个管理器版本号字符串（不写入本文件，仅提示）。"""
+    mj, mn, pt = MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH
+    if segment == "major":
+        mj, mn, pt = mj + 1, 0, 0
+    elif segment == "minor":
+        mn, pt = mn + 1, 0
+    else:
+        pt += 1
+    return f"{mj}.{mn}.{pt}"
 
 
 def version_string() -> str:
@@ -84,4 +152,12 @@ __all__ = [
     "version_string",
     "full_title",
     "bump",
+    "MANAGER_VERSION",
+    "MANAGER_VERSION_MAJOR",
+    "MANAGER_VERSION_MINOR",
+    "MANAGER_VERSION_PATCH",
+    "TASKS_SCHEMA_VERSION",
+    "manager_version_string",
+    "manager_full_title",
+    "bump_manager",
 ]

@@ -1,0 +1,236 @@
+"""TaskRunner 调度器 + Journal 轮转 + bump 工具的单元测试（R9）。
+
+不真实拉起子进程（mock Popen / 直接调用纯函数 / 隔离临时目录），
+避免副作用的稳定测试。runner 的 tasks.json 持久化走模块级 RUNNER_LOG_DIR，
+测试只验证内存状态与纯函数逻辑，不写真实 runner_logs。
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+# ---------------------------------------------------------------------------
+# TaskRunner：五态机 / 并发闸 / 增量聚合 / _spawn_command / poll_once
+# ---------------------------------------------------------------------------
+class TaskRunnerTasksTest(unittest.TestCase):
+    def setUp(self) -> None:
+        from task_runner import TaskRunner
+        self.tmp = Path(tempfile.mkdtemp())
+        # base_dir 注入临时目录：tasks.json / 子任务日志全部落在临时区，
+        # 不影响真实 runner_logs；auto_start=False 不开后台调度线程。
+        self.runner = TaskRunner(max_concurrent=2, auto_start=False,
+                                 base_dir=self.tmp)
+
+    def _add(self, name: str, *, mode: str = "brainstorm",
+             managed_by: str = "gui", auto_start: bool = True):
+        return self.runner.add_task(name=name, topic=name, mode=mode,
+                                    max_turns=0, managed_by=managed_by)
+
+    def test_add_task_and_snapshot(self) -> None:
+        spec = self._add("测试任务")
+        snap = self.runner.get_task(spec.task_id)
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap["name"], "测试任务")
+        self.assertEqual(snap["max_turns"], 0)          # manager 默认无限
+        self.assertIn(snap["status"], ("waiting", "running"))
+
+    def test_start_task_queues_manual(self) -> None:
+        """auto_start=False 的任务 start_task 后 manual_start=True。"""
+        from task_runner import TaskSpec, TaskState
+        spec = TaskSpec(task_id="mt1", name="手动任务", topic="手动任务",
+                        managed_by="gui", auto_start=False)
+        self.runner._states[spec.task_id] = TaskState(spec=spec)
+        ok = self.runner.start_task(spec.task_id)
+        self.assertTrue(ok)
+        with self.runner._lock:
+            st2 = self.runner._states[spec.task_id]
+        self.assertTrue(st2.manual_start)
+
+    def test_run_pending_respects_concurrency(self) -> None:
+        """并发闸：max_concurrent=1 时第二个任务不被拉起。"""
+        from task_runner import TaskState
+        self.runner.max_concurrent = 1
+        s1 = self._add("任务一")
+        s2 = self._add("任务二")
+        with mock.patch.object(self.runner, "_spawn_process",
+                               return_value=(mock.Mock(pid=12345), None)):
+            self.runner._run_pending()
+        with self.runner._lock:
+            states = [st.status for st in self.runner._states.values()]
+        self.assertEqual(sorted(states), ["running", "waiting"])
+
+    def test_aggregate_events_incremental(self) -> None:
+        """增量聚合只读新增字节，token 正确累计（含换行回退）。"""
+        from task_runner import TaskSpec, TaskState
+        sdir = Path(self.tmp) / "sess"
+        sdir.mkdir(parents=True, exist_ok=True)
+        st = TaskState(spec=TaskSpec(task_id="t1", name="t1", topic="t"),
+                       status="running", log_dir=sdir)
+        ev = sdir / "events.jsonl"
+        def _line(seq: int, tok: int) -> str:
+            return json.dumps({"type": "llm_call", "seq": seq, "status": "ok",
+                               "usage": {"total_tokens": tok}})
+        ev.write_text(_line(1, 100) + "\n" + _line(2, 250) + "\n", encoding="utf-8")
+        self.runner._aggregate_events_incremental(st, ev)
+        self.assertEqual(st.total_tokens, 350)
+        with ev.open("a", encoding="utf-8") as fh:
+            fh.write(_line(3, 40) + "\n")
+        self.runner._aggregate_events_incremental(st, ev)
+        self.assertEqual(st.total_tokens, 390)
+        # 失败调用不计 token（status != ok）
+        with ev.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "llm_call", "seq": 4, "status": "error",
+                                 "usage": {"total_tokens": 999}}) + "\n")
+        self.runner._aggregate_events_incremental(st, ev)
+        self.assertEqual(st.total_tokens, 390)
+
+    def test_spawn_command_gui_isolated_config(self) -> None:
+        """gui 任务 spawn 命令包含 --config 独立配置路径（R6）。"""
+        from task_runner import TaskSpec, TaskState
+        st = TaskState(
+            spec=TaskSpec(task_id="g1", name="具身智能", topic="具身智能",
+                          managed_by="gui", mode="brainstorm"),
+            status="waiting", log_dir=Path(self.tmp) / "g1",
+        )
+        cmd = self.runner._spawn_command(st)
+        joined = " ".join(cmd)
+        self.assertIn("--config", joined)
+        self.assertIn("--topic", joined)
+        self.assertIn("--window-title", joined)
+        self.assertIn("具身智能", joined)
+
+    def test_poll_once_converges_stale_running(self) -> None:
+        """R5：poll_once 把进程已死的 running 任务收敛为 stopped。"""
+        from task_runner import TaskSpec, TaskState
+        sdir = Path(self.tmp) / "dead"
+        sdir.mkdir(parents=True, exist_ok=True)
+        spec = TaskSpec(task_id="d1", name="dead", topic="d", managed_by="runner")
+        st = TaskState(spec=spec, status="running", pid=99999999, log_dir=sdir)
+        self.runner._states[spec.task_id] = st
+        self.runner._running_count = 1
+        with mock.patch.object(self.runner, "_pid_alive_batch", return_value=set()):
+            self.runner.poll_once()
+        self.assertEqual(self.runner.get_task("d1")["status"], "stopped")
+
+    def test_pid_alive_batch_parses(self) -> None:
+        """_pid_alive_batch 解析 PowerShell 输出。"""
+        out = "100\n201\n"
+        with mock.patch("subprocess.run") as m:
+            m.return_value = mock.Mock(stdout=out)
+            got = self.runner._pid_alive_batch([100, 201, 999])
+        self.assertEqual(got, {100, 201})
+
+
+# ---------------------------------------------------------------------------
+# Journal：尾部扫描 / 游标 / 轮转
+# ---------------------------------------------------------------------------
+class JournalPerfTest(unittest.TestCase):
+    def _mk(self):
+        from journal import Journal
+        from models import SessionConfig
+        d = Path(tempfile.mkdtemp())
+        cfg = SessionConfig()
+        cfg.topic = "t"
+        return Journal(d, cfg)
+
+    def test_recover_last_seq_via_cursor(self) -> None:
+        j = self._mk()
+        with (j.session_dir / j.SEQ_CURSOR).open("w", encoding="utf-8") as fh:
+            fh.write("524")
+        self.assertEqual(j._recover_last_seq(), 524)
+
+    def test_recover_last_seq_tail_scan_no_cursor(self) -> None:
+        j = self._mk()
+        with (j.session_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+            for i in range(1, 200):
+                fh.write(json.dumps({"type": "x", "seq": i}) + "\n")
+        self.assertEqual(j._recover_last_seq(), 199)
+
+    def test_tail_extract(self) -> None:
+        from journal import Journal
+        f = Journal._extract_last_seq_from_text
+        self.assertEqual(f('{"seq":10}\n{"seq":11}\n'), 11)
+        self.assertEqual(f('{"seq": 5}'), 5)          # json.dumps 带空格也支持
+        self.assertEqual(f('{"type":"a","seq":7}'), 7)
+        self.assertEqual(f('{"seq": "str"}'), 0)      # 非数字不误判
+        self.assertEqual(f('{"seq":7'), 7)            # 半行损坏也能提取（保守续号）
+
+    def test_events_rotate(self) -> None:
+        import journal as J
+        j = self._mk()
+        target_n = int(J.EVENTS_ROTATE_BYTES / 32) + 2   # 每条 ~32B
+        with (j.session_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+            for i in range(target_n):
+                fh.write(json.dumps({"type": "big", "seq": i}) + "\n")
+        j._rotate_events_if_needed()
+        self.assertTrue((j.session_dir / "events.1.jsonl").exists())
+        self.assertTrue(j.events_path.exists())
+
+    def test_seq_cursor_persisted_on_event(self) -> None:
+        j = self._mk()
+        j.log_event("test_event", seq=42)
+        cursor = (j.session_dir / j.SEQ_CURSOR).read_text(encoding="utf-8")
+        self.assertEqual(int(cursor), 42)
+
+
+# ---------------------------------------------------------------------------
+# bump_version 工具
+# ---------------------------------------------------------------------------
+class BumpTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.orig = r'''"""doc"""
+APP_NAME = "x"
+VERSION = "2.7.0"
+MANAGER_VERSION = "1.0.0"
+'''
+        (self.tmp / "version.py").write_text(self.orig, encoding="utf-8")
+        (self.tmp / "CHANGELOG.md").write_text("# CHANGELOG\n\n", encoding="utf-8")
+
+    def _run(self, seg: str, note: str = "") -> int:
+        import bump_version as B
+        with mock.patch.object(B, "VERSION_PY", self.tmp / "version.py"), \
+             mock.patch.object(B, "CHANGELOG", self.tmp / "CHANGELOG.md"), \
+             mock.patch.object(B, "ROOT", self.tmp):
+            return B.main([seg, "--note", note] if note else [seg])
+
+    def test_patch_bump(self) -> None:
+        self.assertEqual(self._run("patch"), 0)
+        text = (self.tmp / "version.py").read_text(encoding="utf-8")
+        self.assertIn('VERSION = "2.7.1"', text)
+        self.assertNotIn('VERSION = "2.7.0"', text)
+
+    def test_minor_bump_resets_patch(self) -> None:
+        self.assertEqual(self._run("minor"), 0)
+        text = (self.tmp / "version.py").read_text(encoding="utf-8")
+        self.assertIn('VERSION = "2.8.0"', text)
+
+    def test_manager_patch_bump(self) -> None:
+        self.assertEqual(self._run("manager-patch"), 0)
+        text = (self.tmp / "version.py").read_text(encoding="utf-8")
+        self.assertIn('MANAGER_VERSION = "1.0.1"', text)
+        self.assertNotIn('MANAGER_VERSION = "1.0.0"', text)
+
+    def test_changelog_appended(self) -> None:
+        self._run("patch", note="尾部扫描优化")
+        text = (self.tmp / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("2.7.0 → 2.7.1", text)
+        self.assertIn("尾部扫描优化", text)
+
+    def test_backup_created(self) -> None:
+        self._run("patch")
+        baks = list(self.tmp.glob("version.py.bak*"))
+        self.assertGreaterEqual(len(baks), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

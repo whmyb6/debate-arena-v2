@@ -1,6 +1,11 @@
 """CLI 无头运行入口（v2 评估 P2-12）。
 
-用途：不打开 GUI，直接以命令行参数驱动一次辩论/头脑风暴会话，
+⚠️ 2026-12-02 起：v2 会话启动权已收归多任务管理器（manager_gui.py / task_runner.py）。
+请通过管理器窗口新增/启动子任务，或注册断点后点击「启动选中」续跑；
+不要直接在命令行运行本文件拉起 v2 会话。
+
+用途（历史）：
+不打开 GUI，直接以命令行参数驱动一次辩论/头脑风暴会话，
 适合定时任务、CI、脚本化批量跑题。
 
 用法示例：
@@ -49,6 +54,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="强制关闭长期记忆")
     p.add_argument("--export-md", default=None, help="会话结束后导出的 Markdown 路径")
     p.add_argument("--quiet", action="store_true", help="不实时打印对话内容")
+    p.add_argument("--log-root", default=None,
+                   help="会话日志根目录（默认 config.py 的 logs/）。多任务管理器用其为"
+                        "每个子任务分配独立日志目录，避免并发写入互相干扰。")
+    p.add_argument("--resume-session", default=None,
+                   help="从指定会话目录的 state.json 断点恢复（logs/<session> 目录名即可），"
+                        "从 last_turn+1 轮继续。与 --topic/--mode 同时给时以断点快照为准。")
     return p.parse_args(argv)
 
 
@@ -71,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg.topic.strip():
         print("[错误] 未指定 --topic 且 config.json 无主题。")
         return 2
+    if args.resume_session and not (Path(args.resume_session) / "state.json").exists():
+        print(f"[错误] --resume-session 目录无 state.json：{args.resume_session}")
+        return 4
     for sp, name in ((cfg.speaker_a, "A"), (cfg.speaker_b, "B")):
         if not sp.base_url.strip() or not sp.model.strip():
             print(f"[错误] 说话方 {name} 的接口地址或模型名未配置（可在 GUI 保存后重试）。")
@@ -105,8 +119,18 @@ def main(argv: list[str] | None = None) -> int:
                 f"记忆 {payload.get('memory', {}).get('arguments', 0)} 论点。"
             )
 
-    orch = Orchestrator(cfg, on_event=on_event)
-    print(f"会话启动：{cfg.mode.label}模式 · 主题：{cfg.topic[:60]}")
+    log_root_path = Path(args.log_root).resolve() if args.log_root else None
+    if args.resume_session:
+        # 断点恢复：以快照为准续跑原会话（Orchestrator 内部会把配置文件里的
+        # secret 用磁盘 config 覆盖，保证调用不被网关拒绝）
+        resume_dir = Path(args.resume_session).resolve()
+        orch = Orchestrator.resume_from_state(
+            resume_dir, config=cfg, on_event=on_event, log_root=log_root_path,
+        )
+        print(f"会话恢复：{cfg.mode.label}模式 · 从断点 {resume_dir.name} 继续")
+    else:
+        orch = Orchestrator(cfg, on_event=on_event, log_root=log_root_path)
+        print(f"会话启动：{cfg.mode.label}模式 · 主题：{cfg.topic[:60]}")
     print(f"日志目录：{orch.session_dir}")
     orch.start()
 

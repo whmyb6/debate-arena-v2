@@ -258,6 +258,10 @@ class SessionConfig:
     b_fallback_enabled: bool = True
     #: C 判定"轻度漂移/严重离题"后是否强制注入回锚指令（默认开）
     c_anchor_enabled: bool = True
+    #: 会话日志根目录（运行时字段，不持久化到 config.json）：
+    #: 管理器多实例场景每个子任务传独立目录，避免并发会话日志互相干扰。
+    #: 空字符串表示使用默认 logs/。
+    log_root: str = ""
 
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         return {

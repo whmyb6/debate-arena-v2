@@ -7,7 +7,8 @@ AIGC:
 ---
 # 大模型对话博弈系统 v2（增强版）—— Tri-LLM Arena (A/B/C · 辩论/头脑风暴)
 
-在 v1（`D:\MobileWork\debate-arena`，A/B 双角色无限对弈）基础上增强的独立项目，
+在 v1（A/B 双角色无限对弈，项目已迁移至
+`C:\Users\Administrator\WorkBuddy\2026-12-02-17-40-54\V1版`）基础上增强的独立项目，
 **完全不影响 v1 运行**。新增评估方 C，解决 v1 的三大痛点：
 
 | v1 痛点 | v2 解决方案 |
@@ -41,13 +42,16 @@ cd D:\MobileWork\debate-arena-v2
 默认 `config.json` 已切换为**头脑风暴模式**并以「如何让AI像哲学家一样提出问题…」为主题；
 在 GUI 中可随时切换两种模式（切换即生效于下一次启动）。
 
+> ⚠️ 注意：全局 config.json 可能被子任务会话改写（v2.7.1 起子任务改用独立配置，
+> 全局仅主界面使用）。当前全局主题为 `具身智能`（最近一次子任务写入）。
+
 ### 三方配置
 
 | 角色 | 默认值（config.json · 头脑风暴） | 说明 |
 | --- | --- | --- |
 | A 发散方 | `auto` @ 8788 | 温度 0.9，每轮一个新的具体想法/角度 |
-| B 挑战方 | `moma-vip-dsv4-flash/*` @ 8788 | 温度 0.75，挑战漏洞/反例/补强 |
-| C 引导者 | `moma-vip-dsv4-flash/*` @ 8788 | 温度 0.35，**system prompt 留空即可**——系统自动生成引导指令 |
+| B 挑战方 | `moma-coding-auto/moma/coding-auto` @ 8788 | 温度 0.75，挑战漏洞/反例/补强（角色级上下文预算 24K，防 502） |
+| C 引导者 | `moma-coding-auto/moma/coding-auto` @ 8788 | 温度 0.35，**system prompt 留空即可**——系统自动生成引导指令 |
 
 C 的 system_prompt 留空时，系统自动注入内置引导/评估指令（要求输出固定 JSON）：
 `verdict`（on_topic/drifting/severe_off）、`reasons`、`logic_conflicts`、
@@ -149,11 +153,68 @@ C 的 system_prompt 留空时，系统自动注入内置引导/评估指令（�
 ```
 logs/<会话id>/
 ├── events.jsonl      全量事件（llm_call / judge / c_drift_verdict / session_start(mode) ...）
+│                     超过 50MB 自动轮转为 events.1.jsonl / events.2.jsonl（保留 10 份）
+├── events.seq        事件序列号游标（断点恢复 O(1) 续号，不再全量扫描）
 ├── transcript.md     对话稿 + 「⚖ 引导者 C 阶段引导 / 评估方 C 监察」小节
 ├── prompts/NNNN_?_prompt.txt  每次调用（含 C）的完整提示词
 ├── memory.json       长期记忆快照（审计用，需要时导出）
 └── session.json      配置快照（含 mode，密钥脱敏）
 ```
+
+---
+
+## 多任务管理器（v2.7 新增，manager_gui.py / task_runner.py）
+
+v2 会话启动权已收归管理器：**不要直接运行 main.py / cli.py 拉起会话**，
+一律通过管理器「启动选中」续跑断点，或新建子任务。
+
+```powershell
+cd D:\MobileWork\debate-arena-v2
+start_manager.bat        # 或直接双击
+```
+
+| 能力 | 说明 |
+| --- | --- |
+| 子任务列表 | 任务名/主题/模式/状态/轮次/Token/PID/日志目录，3 秒自动刷新，列宽可调 |
+| 新建子任务 | 指定任务名+主题（任务名 = 子任务窗口标题），复用 v2 全部模块，独立进程+独立日志目录 |
+| 轮次控制 | 默认无限轮（由子任务窗口自行决定停止） |
+| 断点恢复 | 把已有会话注册为可恢复任务，`--resume` 从 last_turn+1 无缝续跑 |
+| 单实例 | 管理器单实例锁：重复启动自动前置已有窗口并退出 |
+| Token 一致性 | 以子任务窗口为准（live_stats.json 2s 权威镜像），三通道兜底 |
+| 并发 | 最大并发 1-8 可调，等待/运行/完成/失败/停止五态机 |
+
+### 版本控制（v2.7.1 起自动 bump）
+
+`version.py` 统一管理两套版本线（v2 主程序 + 管理器），修改功能后执行：
+
+```powershell
+.venv\Scripts\python bump_version.py patch --note "本次修改说明"        # 主程序 y+1
+.venv\Scripts\python bump_version.py minor --note "新增功能说明"         # 主程序 x+1（y 归零）
+.venv\Scripts\python bump_version.py manager-patch --note "管理器修复"   # 管理器 y+1
+.venv\Scripts\python bump_version.py manager-minor --note "管理器新功能" # 管理器 x+1
+```
+
+工具自动：写回 version.py 版本常量 + 记录说明 + 追加 CHANGELOG.md + 自动备份。
+改代码 → bump → commit（合并消息建议带新旧版本号）。
+
+### 会话清理（tools/cleanup_sessions.py）
+
+```powershell
+.venv\Scripts\python tools/cleanup_sessions.py                # 报告（dry-run）
+.venv\Scripts\python tools/cleanup_sessions.py --archive      # 过期会话移入 logs/_archive/
+.venv\Scripts\python tools/cleanup_sessions.py --delete --yes # 直接删除（危险，确认后执行）
+```
+
+默认保留最近 7 天 + 最近 20 个会话，主会话（2026-12-01_13-55-43_117，218 轮核心资产）豁免。
+
+---
+
+## 会话配置隔离（v2.7.1 起）
+
+- 全局 `config.json`：主界面/GUI 使用；
+- 每个子任务 | 独立配置 `runner_logs/<task_id>/config.json`（从全局复制 + 覆盖 topic），
+  通过 `--config` 传给子任务 GUI —— 多任务不再互相改写对方的主题/参数；
+- 密钥始终存全局 `secrets.dat`（DPAPI 加密），独立配置永不落明文密钥。
 
 ---
 
@@ -195,26 +256,8 @@ python watchdog.py ^
 - 连续拉起/强杀失败达 `--max-crash` 次 → 熔断退出，避免循环死重启；
 - 运行日志：`watchdog.log`（项目根目录）。
 
-## 测试
-
-```powershell
-# 离线核心测试（辩论模式：55 项断言 + 新 prompts.jsonl 断言，Mock 上游，不耗算力）
-.venv\Scripts\python.exe tests\test_v2_core.py
-
-# 离线核心测试（头脑风暴模式：38 项断言，含 kickoff 出题/纠偏/引导）
-.venv\Scripts\python.exe tests\test_v2_brainstorm.py
-
-# 真实通道 5 轮验证（辩论模式，耗少量算力）
-.venv\Scripts\python.exe tests\verify_live_v2.py
-
-# 真实通道 5 轮验证（头脑风暴模式：开场出题 + A发散/B挑战 + 阶段引导）
-.venv\Scripts\python.exe tests\verify_brainstorm_live.py
-
-# GUI 离屏 30 项断言
-.venv\Scripts\python.exe tests\check_gui_offscreen.py
-
-# SSE 流式能力冒烟（mock 网关）
-.venv\Scripts\python.exe tests\smoke_sse.py
+# 调度器/管理模块 + 调度器单元测试（含五态机/并发闸/增量聚合/bump 工具）
+.venv\Scripts\python.exe -m unittest tests.test_task_runner_plus
 ```
 
 ---
@@ -228,19 +271,27 @@ debate-arena-v2/
 ├── cli.py            无头 CLI 入口（--topic/--max-turns/--export-md）★
 ├── analyze.py        会话日志分析（token/延迟/漂移/记忆统计）★
 ├── gui.py            三方 GUI（模式下拉 + A/B/C 标签 + C 输出面板 + C 统计）
+├── manager_gui.py    多任务管理器窗口（单实例锁 + 子任务增删/启停 + Token 通报）★
+├── task_runner.py    子任务调度器（五态机 / 并发闸 / 增量统计聚合 / 独立配置生成）★
+├── watchdog.py       崩溃守护（30s 探测 / 断点拉起 / manager 在位则不自拉）★
+├── bump_version.py   版本号自动 bump 工具（写回 version.py + CHANGELOG）★
 ├── orchestrator.py   A→B→C 编排（kickoff 出题 + judge_interval 引导/监察 + C异步并行）
 ├── judicator.py      角色 C（引导者/评估方，JSON 解析 / 降级 / 记忆更新）★
 ├── memory.py         长期记忆（论点/共识/冲突/检查点）★
 ├── context.py        上下文管理（最大预算 + 记忆与 C 提醒注入 + 增量字符缓存）
 ├── llm_client.py     OpenAI 兼容客户端（复用 v1 + SSE 流式 chat_stream）
-├── journal.py        日志（prompts.jsonl 合并留痕 + 事件流轻量化 + 密钥scrub扩展）
+├── journal.py        日志（prompts.jsonl 合并留痕 + 事件流轻量化 + seq 游标 + 轮转）
 ├── stats.py          统计（C tokens / judgements）
 ├── models.py         数据模型（Speaker.C / JudgeRecord / DebateMode / SpeakerRole）
-├── config.py         配置（三方密钥 + mode 持久化）
-├── config.json       默认配置（头脑风暴模式 · AI哲学家提问主题 · C 每 3 轮）
+├── config.py         配置（三方密钥 + mode 持久化 + 独立路径读写）
+├── config.json       默认配置（全局；子任务用独立 config）
+├── runner_logs/      子任务数据（tasks.json + <task_id>/ 各日志与会话）
+├── tools/
+│   └── cleanup_sessions.py   会话清理/归档（dry-run 默认，--archive/--delete）★
 └── tests/
     ├── test_v2_core.py         56 项离线测试（辩论，含 prompts.jsonl 断言）
     ├── test_v2_brainstorm.py   38 项离线测试（头脑风暴）★
+    ├── test_task_runner_plus.py 17 项（调度器/Journal 轮转/bump 工具）★
     ├── check_gui_offscreen.py  30 项 GUI 离屏断言
     ├── smoke_sse.py            SSE 流式冒烟（mock 网关）★
     ├── verify_live_v2.py       真实通道 5 轮验证（辩论）

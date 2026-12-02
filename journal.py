@@ -5,16 +5,35 @@
   （verdict / reasons / logic_conflicts / chain_assessment / reminder）；
 - 会话信息中加入 C 方配置与记忆开关描述。
 
+性能优化（v2.7.1，评估 R1+R7）：
+- _recover_last_seq：改为**尾部逆序扫描**（从文件末尾向前读最后 64KB，
+  逆序找最后一个 "seq":N 整数字段），不再全量逐行 json.loads 125MB 事件流，
+  断点恢复从秒级降到毫秒级；
+- seq 游标文件 events.seq：每次写事件时顺带把最新 seq 落盘（原子 tmp+rename），
+  _recover_last_seq 优先读游标，无游标/损坏时回退尾部逆序扫描；
+- 事件流轮转：events.jsonl 超过 EVENTS_ROTATE_BYTES（默认 50MB）时自动轮转
+  归档为 events.1.jsonl / events.2.jsonl …（保留 EVENTS_KEEP_ARCHIVES=10 份），
+  当前活动文件始终是 events.jsonl，长期运行不再无限膨胀；
+- 轮转后 scanning 兜底跨归档文件找最大 seq（保持续号正确）。
+
 安全约定与 v1 一致：密钥一律脱敏后才写盘。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+#: 事件流轮转阈值：当前 events.jsonl 超过该大小后轮转（归档 1 份 + 开新文件）
+EVENTS_ROTATE_BYTES = 50 * 1024 * 1024
+#: 保留的归档事件文件份数（events.N.jsonl，不含当前 events.jsonl）
+EVENTS_KEEP_ARCHIVES = 10
+#: 尾部逆序扫描时读取的窗口大小（bytes）
+_RECOVER_TAIL_WINDOW = 64 * 1024
 
 from models import (
     DebateMode,
@@ -50,6 +69,7 @@ class Journal:
         self._lock = threading.Lock()
         self._seq = 0
         self._secrets: list[str] = self._collect_secrets(config)
+        self._events_fh: Any = None   # 惰性打开的事件文件句柄（写时打开，避免跨轮转悬挂）
 
         # 目录/文件创建失败（权限、磁盘满等）不静默：抛给上层做友好提示，
         # 避免后续所有写盘操作收到难以理解的原始 OSError。
@@ -68,24 +88,154 @@ class Journal:
         else:
             self._init_transcript(config)
 
+    # -- 事件 seq 恢复（R1：尾部逆序 + 游标，避免全量扫描） ----------------
+    SEQ_CURSOR = "events.seq"
+
     def _recover_last_seq(self) -> int:
-        """从既有事件流中找回最后已用的 seq（断点续跑时续号）。"""
-        last = 0
+        """找回事件流中最后使用的 seq（断点续跑续号）。
+
+        优先级（从快到慢）：
+        1. events.seq 游标文件（每次写事件时原子更新）——O(1)；
+        2. 尾部逆序扫描当前 events.jsonl 最后 64KB——O(常数)；
+        3. 跨归档全量扫描兜底（仅游标缺失且尾部未命中时）。
+        """
+        last = self._read_seq_cursor()
+        if last > 0:
+            return last
+        tail = self._scan_tail_seq()
+        if tail > 0:
+            return tail
+        return self._scan_all_archives()
+
+    def _read_seq_cursor(self) -> int:
+        try:
+            cursor = self.session_dir / self.SEQ_CURSOR
+            if not cursor.exists():
+                return 0
+            val = int(cursor.read_text(encoding="utf-8").strip() or "0")
+            return val if val > 0 else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _scan_tail_seq(self) -> int:
+        """逆序扫描当前事件文件尾部窗口，找最后一个整型 seq。"""
         if not self.events_path.exists():
             return 0
         try:
-            with self.events_path.open("r", encoding="utf-8") as fh:
-                for line in fh:
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    seq = item.get("seq")
-                    if isinstance(seq, int) and seq > last:
-                        last = seq
+            size = self.events_path.stat().st_size
+            with self.events_path.open("rb") as fh:
+                fh.seek(max(0, size - _RECOVER_TAIL_WINDOW))
+                chunk = fh.read().decode("utf-8", errors="replace")
         except OSError:
             return 0
+        return self._extract_last_seq_from_text(chunk)
+
+    def _scan_all_archives(self) -> int:
+        """兜底：跨当前文件 + 全部归档文件找最大 seq（只读行内 "seq" 字段）。"""
+        last = 0
+        for path in self._event_files_ordered():
+            try:
+                with path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    step = _RECOVER_TAIL_WINDOW
+                    for offset in range(max(0, size - step), -1, -step):
+                        fh.seek(offset)
+                        data = fh.read(min(step, size - offset) + 1)
+                        found = self._extract_last_seq_from_text(
+                            data.decode("utf-8", errors="replace"))
+                        if found > last:
+                            last = found
+                        if offset == 0:
+                            break
+            except OSError:
+                continue
         return last
+
+    @staticmethod
+    def _extract_last_seq_from_text(text: str) -> int:
+        """在文本片段中逆序找最后一个 `"seq":<int>` 字段（兼容冒号后空格）。"""
+        idx = len(text)
+        while idx > 0:
+            pos = text.rfind('"seq"', 0, idx)
+            if pos < 0:
+                return 0
+            rest = text[pos + 5:].lstrip()
+            if not rest or rest[0] != ":":
+                idx = pos
+                continue
+            num_start = pos + 5
+            # 跳过冒号与可能的空白
+            k = num_start
+            while k < len(text) and text[k] in " \t:":
+                k += 1
+            j = k
+            while j < len(text) and text[j].isdigit():
+                j += 1
+            if j > k:
+                try:
+                    val = int(text[k:j])
+                except ValueError:
+                    idx = pos
+                    continue
+                if val > 0:
+                    return val
+            idx = pos
+        return 0
+
+    def _event_files_ordered(self) -> list[Path]:
+        """当前事件文件在前、归档在后（events.jsonl, events.1.jsonl, …）。"""
+        out = [self.events_path]
+        arch = sorted(
+            self.session_dir.glob("events.*.jsonl"),
+            key=lambda p: int(p.stem.split(".")[1]) if p.stem.split(".")[1].isdigit() else 0,
+        )
+        out.extend(arch)
+        return out
+
+    def _rotate_events_if_needed(self) -> None:
+        """当前 events.jsonl 超过阈值时轮转归档，保持活动文件体积受控。"""
+        try:
+            if not self.events_path.exists():
+                return
+            if self.events_path.stat().st_size < EVENTS_ROTATE_BYTES:
+                return
+            # 已有归档整体后移一格：events.1 → events.2 …（保留上限份）
+            for n in range(EVENTS_KEEP_ARCHIVES, 0, -1):
+                src = self.session_dir / (f"events.{n}.jsonl" if n else "events.jsonl")
+                if n == EVENTS_KEEP_ARCHIVES and src.exists():
+                    try:
+                        src.unlink()
+                    except OSError:
+                        pass
+                    continue
+                dst = self.session_dir / (f"events.{n + 1}.jsonl" if n else "events.1.jsonl")
+                if src.exists():
+                    try:
+                        src.replace(dst)
+                    except OSError:
+                        pass
+            try:
+                (self.session_dir / "events.jsonl").replace(
+                    self.session_dir / "events.1.jsonl")
+            except OSError:
+                pass
+            # 轮转后活动文件必须存在（空文件），后续事件继续追加
+            try:
+                self.events_path.touch(exist_ok=True)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def _persist_seq_cursor(self, seq: int) -> None:
+        """把最新 seq 原子写入游标文件。"""
+        try:
+            tmp = self.session_dir / (self.SEQ_CURSOR + ".tmp")
+            tmp.write_text(str(seq), encoding="utf-8")
+            tmp.replace(self.session_dir / self.SEQ_CURSOR)
+        except OSError:
+            pass
 
     # -- 初始化 ------------------------------------------------------------
 
@@ -319,8 +469,12 @@ class Journal:
     def _append_event(self, event: dict[str, Any]) -> None:
         line = json.dumps(event, ensure_ascii=False)
         with self._lock:
+            self._rotate_events_if_needed()
             with self.events_path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
+            seq = event.get("seq")
+            if isinstance(seq, int) and seq > 0:
+                self._persist_seq_cursor(seq)
 
     # -- 运行时状态快照（v2.6.0 实时保存 + 断点恢复） ---------------------
 
@@ -432,16 +586,21 @@ class Journal:
         return count
 
     def events(self) -> list[dict[str, Any]]:
-        if not self.events_path.exists():
-            return []
+        """读取全部事件（当前活动文件 + 归档），保持轮转后读取完整。"""
         out: list[dict[str, Any]] = []
-        for line in self.events_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
+        for path in self._event_files_ordered():
+            if not path.exists():
                 continue
             try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+            except OSError:
                 continue
         return out
 

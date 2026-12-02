@@ -1,6 +1,11 @@
 """V2 对弈系统看门狗守护进程（watchdog）。
 
-用途
+⚠️ 2026-12-02 起：v2 会话启动权已收归多任务管理器（manager_gui.py / task_runner.py）。
+本 watchdog 不再作为 v2 的拉起源使用——v2 的启动/恢复/停止一律通过管理器
+（「启动选中」按钮 / TaskRunner.start_task()）执行，外部直接运行 cli.py /
+main.py 续跑会话不再受支持。本文件保留仅供历史参考与调试。
+
+用途（历史）
 ----
 守护 debate-arena-v2 的无头长跑会话（main.py --auto-start）：
 1. 进程不复存在  -> 自动拉起
@@ -18,6 +23,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -51,11 +57,13 @@ def now() -> str:
 
 
 def find_target(project: Path) -> int | None:
-    """返回匹配 debate-arena-v2 的 main.py 进程 PID，无则 None。
+    """返回匹配 debate-arena-v2 的 v2 会话进程 PID（main.py / cli.py / gui.py --resume），无则 None。
 
     判定：cmdline[0] 可执行路径含 debate-arena-v2（或 exe 路径含），
-    且 cmdline 其余部分含 main.py。v1 的 exe 是 debate-arena（不带 v2），
-    天然区分。
+    且 cmdline 其余部分含 main.py / cli.py / `gui.py`。
+    关键：**管理器（manager_gui.py）不是会话进程**，不算被守护目标；
+    同时显式排除 `gui.py --topic`（管理器子任务，其生命周期由管理器管理），
+    只认 `gui.py --resume …logs/` 的主会话 GUI。
     """
     tag = PROJECT_TAG
     for p in psutil.process_iter(["pid", "cmdline", "exe", "name"]) if psutil else []:
@@ -66,19 +74,54 @@ def find_target(project: Path) -> int | None:
             if "python" not in name:
                 continue
             joined = " ".join(cmd) + " " + exe
-            if tag in joined and ENTRY in joined:
+            if tag not in joined:
+                continue
+            if any(blk in joined for blk in ("manager_gui", "watchdog.py", "task_runner")):
+                continue
+            if ENTRY in joined:
+                return p.info["pid"]
+            if re.search(r"(^|[\s/\\])gui\.py([\s'\"]|$)", joined) and "--resume" in joined:
                 return p.info["pid"]
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
     return None
 
 
+def manager_running() -> bool:
+    """管理器（manager_gui.py 常驻进程）是否在运行。
+
+    R3：管理器启动后，v2 会话拉起权唯一由管理器掌握；此时 watchdog
+    不再自行拉起，避免「双拉」导致进程互相残杀/重复会话。
+    """
+    tag = PROJECT_TAG
+    for p in psutil.process_iter(["pid", "cmdline", "name"]) if psutil else []:
+        try:
+            cmd = p.info.get("cmdline") or []
+            name = (p.info.get("name") or "").lower()
+            if "python" not in name:
+                continue
+            joined = " ".join(cmd)
+            if tag in joined and "manager_gui.py" in joined:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return False
+
+
 def latest_session_dir(project: Path) -> Path | None:
+    """选择会话目录：优先最近有 state.json 的可恢复会话。
+
+    v2.6.2：此前按目录 mtime 排序，被杀/启动失败留下的空壳目录
+    （无 state.json、无 events）会盖过真实断点会话，导致 --resume
+    被跳过、每次都从 --auto-start 新会话重来（丢失长期进度）。
+    现在先筛出有 state.json 的目录；只有全部无断点时才回退到 mtime 最新。
+    """
     logs = project / "logs"
     if not logs.exists():
         return None
     dirs = sorted(logs.glob("20*/"), key=lambda d: d.stat().st_mtime, reverse=True)
-    return dirs[0] if dirs else None
+    resumable = [d for d in dirs if (d / "state.json").exists()]
+    return resumable[0] if resumable else (dirs[0] if dirs else None)
 
 
 def last_event_mtime(project: Path) -> float | None:
@@ -161,6 +204,14 @@ def main() -> int:
             stale = age > args.stale_mins * 60
 
         if pid is None:
+            # R3：管理器在位时，v2 会话启动权唯一由管理器掌握——watchdog 只观察不拉起，
+            # 避免双拉（manager + watchdog 各拉起一个 gui 进程）互相打架。
+            if manager_running():
+                crash_count = 0
+                logger.info("[%s] 管理器在位，跳过自动拉起（由管理器负责启动会话）",
+                            now())
+                time.sleep(args.interval)
+                continue
             logger.warning("[%s] 进程不存在，执行拉起（连续失败计数=%s）", now(), crash_count)
             if crash_count >= args.max_crash:
                 logger.error("连续失败达 %s 次，停止自动拉起，请人工检查。退出。", args.max_crash)
