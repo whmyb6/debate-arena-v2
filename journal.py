@@ -479,6 +479,12 @@ class Journal:
     # -- 运行时状态快照（v2.6.0 实时保存 + 断点恢复） ---------------------
 
     STATE_FILE = "state.json"
+    # A3 分卷：state.json 只保留最近 N 轮 turns，更早的轮次转存
+    # state_pages/<turns_page_%03d.json> 分卷文件。恢复时按序合并，
+    # 避免长时间运行后单文件线性膨胀（主会话 222 轮 → 3.2MB 诊断案例）。
+    STATE_KEEP_TURNS = 40
+    STATE_PAGES_DIR = "state_pages"
+    STATE_PAGE_PREFIX = "turns_page_"
 
     def save_runtime_state(
         self,
@@ -511,6 +517,18 @@ class Journal:
             "mode": mode or self.mode.value if hasattr(self.mode, "value") else mode or "",
             "config": config_snapshot or {},
         }
+        # ---- A3 分卷：turns 超过保留数时，旧轮移入 state_pages/ 分卷 ----
+        ctx = payload.get("context") or {}
+        turns_raw = ctx.get("turns") or []
+        if len(turns_raw) > self.STATE_KEEP_TURNS:
+            keep = self.STATE_KEEP_TURNS
+            old_part = turns_raw[:-keep]   # 最早的部分 → 分卷
+            recent_part = turns_raw[-keep:]  # 最近 keep 轮 → state.json
+            if old_part:
+                self._append_turns_page(old_part, payload.get("last_turn", 0))
+            ctx["turns"] = recent_part
+            # 记录分卷偏移量：恢复时按序拼接分卷 + 近期
+            payload["context"]["turns_pages_last"] = payload.get("last_turn", 0)
         tmp = self.session_dir / (self.STATE_FILE + ".tmp")
         final = self.session_dir / self.STATE_FILE
         try:
@@ -523,15 +541,123 @@ class Journal:
             # 快照失败不阻断主流程；日志目录磁盘满时事件流照常工作。
             pass
 
+    def _pages_dir(self) -> Path:
+        return self.session_dir / self.STATE_PAGES_DIR
+
+    def _turns_page_files(self) -> list[Path]:
+        """按序号返回分卷文件（turns_page_001.json ... 排序）。"""
+        d = self._pages_dir()
+        if not d.is_dir():
+            return []
+        return sorted(d.glob(self.STATE_PAGE_PREFIX + "*.json"),
+                      key=lambda p: int(p.stem.rsplit("_", 1)[-1]))
+
+    def _append_turns_page(self, turns: list[dict[str, Any]], last_turn: int) -> None:
+        """把旧轮 turns 追加进分卷（幂等：按 index 去重，不重复/不覆盖）。
+
+        - 无分卷 → 新建第 001 卷；
+        - 已有分卷 → 合并到最后卷（超过一容量则开新卷），
+          合并前按 index 去重：已在任意分卷的轮不再写入；
+        - 每次接收的是「全量窗口 turns 的前段（旧轮）」，去重保证
+          分批写入（每轮实时保存）不会因轮次前移而重复或覆盖。
+        """
+        try:
+            if not turns:
+                return
+            # 已存在的全部 index（分卷 ∪ 近期 state.json）
+            known: dict[int, dict[str, Any]] = {}
+            for pf in self._turns_page_files():
+                try:
+                    page = json.loads(pf.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                for t in page.get("turns") or []:
+                    if isinstance(t, dict) and "index" in t:
+                        known[int(t["index"])] = t
+            new_turns = [
+                t for t in turns
+                if isinstance(t, dict) and "index" in t
+                and int(t["index"]) not in known
+            ]
+            if not new_turns:
+                return
+            # 与既有分卷按 index 排序合并
+            merged = sorted(known.values(), key=lambda t: int(t["index"]))
+            merged.extend(new_turns)
+            merged.sort(key=lambda t: int(t["index"]))
+            # 按容量分卷
+            d = self._pages_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            cap = self.STATE_KEEP_TURNS
+            chunks = [merged[i:i + cap] for i in range(0, len(merged), cap)]
+            for idx, chunk in enumerate(chunks, start=1):
+                self._write_page_file(idx, chunk, last_turn)
+            # 删除多余旧卷（容量缩减时）
+            files = self._turns_page_files()
+            for pf in files[len(chunks):]:
+                try:
+                    pf.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            # 分卷失败不阻断主流程（state.json 仍含最近轮）
+            pass
+
+    def _write_page_file(self, idx: int, turns: list[dict[str, Any]],
+                         last_turn: int) -> None:
+        try:
+            d = self._pages_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            f = d / f"{self.STATE_PAGE_PREFIX}{idx:03d}.json"
+            f.write_text(
+                json.dumps({"last_turn": last_turn, "turns": turns},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
     def load_runtime_state(self) -> dict[str, Any]:
-        """读取最近一次运行时快照；无快照或损坏返回 {}。"""
+        """读取最近一次运行时快照；无快照或损坏返回 {}。
+
+        A3 分卷：state.json 只保留最近 N 轮，若存在 state_pages/ 分卷，
+        则按序读取并拼回全量 turns（旧轮在前、近期在后），兼容旧格式
+        （无分卷时直接返回既有内容）。
+        """
         path = self.session_dir / self.STATE_FILE
         if not path.exists():
             return {}
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {}
+        # ---- A3 分卷合并 ----
+        if data.get("context", {}).get("turns_pages_last"):
+            try:
+                seen: dict[int, dict[str, Any]] = {}
+                for pf in self._turns_page_files():
+                    try:
+                        page = json.loads(pf.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    pt = page.get("turns") or []
+                    if isinstance(pt, list):
+                        for t in pt:
+                            if isinstance(t, dict) and "index" in t:
+                                idx = int(t["index"])
+                                # 分卷只承载旧轮；同 index 以最近内容为准
+                                seen[idx] = t
+                recent = data.get("context", {}).get("turns") or []
+                for t in recent:
+                    if isinstance(t, dict) and "index" in t:
+                        seen[int(t["index"])] = t
+                merged = [seen[i] for i in sorted(seen)]
+                data["context"]["turns"] = merged
+                data["context"].pop("turns_pages_last", None)
+            except Exception:  # noqa: BLE001
+                # 分卷合并失败：保留 state.json 近期轮（可恢复核心状态）
+                pass
+        return data
 
     def _append_transcript_call(self, record: LlmCallRecord) -> None:
         mode = self.mode

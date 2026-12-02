@@ -57,6 +57,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-root", default=None,
                    help="会话日志根目录（默认 config.py 的 logs/）。多任务管理器用其为"
                         "每个子任务分配独立日志目录，避免并发写入互相干扰。")
+    p.add_argument("--config", default=None,
+                   help="独立配置文件路径（R6 会话隔离：子任务/测试注入专用配置，"
+                        "默认读全局 config.json）。")
     p.add_argument("--resume-session", default=None,
                    help="从指定会话目录的 state.json 断点恢复（logs/<session> 目录名即可），"
                         "从 last_turn+1 轮继续。与 --topic/--mode 同时给时以断点快照为准。")
@@ -65,7 +68,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    cfg = load_config()
+    # R6：--config 指向独立配置文件时读取它（A/B/C 密钥从全局 secrets 还原），
+    # 便于子任务/集成测试注入 mock 网关等专用配置，不触碰全局 config.json。
+    cfg = load_config(args.config) if args.config else load_config()
     if args.topic:
         cfg.topic = args.topic
     if args.mode:

@@ -796,7 +796,11 @@ class TaskRunner:
                 cmd += ["--auto-start"]
             return cmd
 
+        # R6 会话隔离：所有子任务（含 headless runner 任务）都用独立配置，
+        # 避免多任务并发读写全局 config.json 互相覆盖主题/参数。
+        cfg_path = self._ensure_task_config(st)
         cmd = [str(VENV_PYTHON), str(CLI_ENTRY),
+               "--config", str(cfg_path),
                "--topic", st.spec.topic,
                "--mode", st.spec.mode]
         if st.spec.max_turns > 0:

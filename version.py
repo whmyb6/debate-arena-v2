@@ -25,6 +25,17 @@
         此前按目录 mtime 排序，启动失败留下的空壳目录会盖过真实断点，
         导致 --resume 被跳过、每次都 --auto-start 从零开新会话；
       · 实测修复后 v2 正确带 --resume 13-55-43_117 恢复（第 25 轮）。
+  - 2.7.3 本次迭代修改（y +1，A3/A5/A6 架构加固）：
+      · A3 state.json 分卷：超过 40 轮的历史 turns 转存 state_pages/ 分卷，
+        恢复时按 index 去重合并，长期会话快照不再线性膨胀；
+      · A5 orchestrator 拆包：1361 行 → orchestrator.py（1014，核心状态机）
+        + orchestrator_persist.py（快照/恢复 mixin）
+        + orchestrator_threads.py（后台线程 + 看门狗 mixin），净 -211 行，
+        清理历史遗留的重复 _summarizer_callable；
+      · A6 闭环集成测试：tests/test_e2e_loop.py 真实拉起 cli.py 子进程 +
+        mock LLM 网关，验证「调度器→子进程→LLM→日志→断点恢复」全链路；
+      · CLI/调度器 --config 隔离：cli.py 新增 --config；task_runner 的
+        headless runner 子任务也走独立配置，多任务彻底不互踩全局 config。
   - 2.7.2 本次迭代修改（y +1，A1/A2/A4 架构加固）：
       · A2 后台线程硬超时看门狗：C 评估/摘要线程超过 480s 强制放弃等待，
         主循环不再被悬挂线程拖住（发 log 事件留痕，daemon 线程自然回收）；
@@ -86,7 +97,7 @@
 """
 
 APP_NAME = "大模型对话博弈系统 v2"
-VERSION = "2.7.2"
+VERSION = "2.7.3"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -95,7 +106,9 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 # 规则：
 #   - patch(y)：修改一个功能 / 修复一个 bug；
 #   - minor(x)：新增一个功能（y 归零）。
-# 当前版本 1.0.2：
+# 当前版本 1.0.3：
+#   - 1.0.3（2026-12-02，A6）：task_runner 的 headless runner 子任务也走
+#     独立配置（--config 注入，与 gui 分支一致），多任务彻底不互踩全局 config；
 #   - 1.0.2（2026-12-02，A1）：进程生命周期集成验证脚本
 #     tools/verify_process_lifecycle.py（真实进程拉起+存活断言+单实例验证）；
 #   - 1.0.1（2026-12-02，评估 R2/R3/R5/R6）：单实例锁、子进程防 Job Object 回收、
@@ -104,7 +117,7 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 #     tasks.json 引入 schema_version + manager_version 版本控制字段；
 #     窗口标题/界面显示管理器版本。
 # --------------------------------------------------------------------------
-MANAGER_VERSION = "1.0.2"
+MANAGER_VERSION = "1.0.3"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )
