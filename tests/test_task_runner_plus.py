@@ -232,5 +232,118 @@ MANAGER_VERSION = "1.0.0"
         self.assertGreaterEqual(len(baks), 1)
 
 
+# ---------------------------------------------------------------------------
+# A2：后台线程硬超时看门狗（orchestrator._bg_*）
+# ---------------------------------------------------------------------------
+class WatchdogTest(unittest.TestCase):
+    """验证 A2 看门狗：登记启动时刻、超时判定、未超时不误报。"""
+
+    def setUp(self) -> None:
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from orchestrator import Orchestrator
+        self.orch = Orchestrator.__new__(Orchestrator)
+        # 手工初始化 A2 状态（绕过 __init__ 的完整构造）
+        self.orch._bg_lock = __import__("threading").Lock()
+        self.orch._bg_started_at = {}
+        self.orch._bg_abandoned = set()
+        self.orch._BG_HARD_TIMEOUT = 480.0
+        self.orch._emit = lambda t, p: None
+
+    def test_mark_and_check(self) -> None:
+        import threading, time
+        self.orch._bg_mark_started("judicator-c-turn3")
+        # 刚登记的线程仍在运行 → 未超时，不报悬挂
+        thread = threading.Thread(target=lambda: None, daemon=True)
+        # 手动塞一个 start time 很久以前 + 一个与当前时间差很小的场景
+        self.orch._bg_started_at["judicator-c-turn3"] = (
+            time.monotonic() - self.orch._BG_HARD_TIMEOUT - 10
+        )
+        # 线程 aliveness 无法伪造，直接测超时时间判定分支
+        # （用一个永不结束的 daemon 线程模拟悬挂）
+        ev = threading.Event()
+
+        def _hang() -> None:
+            ev.wait(600)
+
+        t = threading.Thread(target=_hang, name="judicator-c-turn9", daemon=True)
+        t.start()
+        self.orch._bg_started_at["judicator-c-turn9"] = (
+            time.monotonic() - self.orch._BG_HARD_TIMEOUT - 20
+        )
+        hung = self.orch._bg_check_watchdog("judicator-c-turn9", t)
+        self.assertTrue(hung, "超过硬超时的存活线程应被判为悬挂")
+        # 未超时的线程不应误报
+        t2 = threading.Thread(target=lambda: None, name="judicator-c-turn10",
+                              daemon=True)
+        t2.start()
+        self.orch._bg_started_at["judicator-c-turn10"] = time.monotonic()
+        self.assertFalse(self.orch._bg_check_watchdog("judicator-c-turn10", t2),
+                         "未超时的线程不应被误判为悬挂")
+        # 线程结束后清理登记
+        self.orch._bg_started_at["judicator-c-turn10"] = time.monotonic()
+        self.orch._bg_check_watchdog("judicator-c-turn10", None)
+        self.assertNotIn("judicator-c-turn10", self.orch._bg_started_at)
+        ev.set()
+        t.join(timeout=2)
+        t2.join(timeout=2)
+
+
+# ---------------------------------------------------------------------------
+# A4：config 跨进程原子写
+# ---------------------------------------------------------------------------
+class AtomicWriteTest(unittest.TestCase):
+    """验证 A4：_locked_write_text 原子写 + 锁清理 + 并发安全。"""
+
+    def setUp(self) -> None:
+        import json as _json
+        self.json = _json
+        from config import SessionConfig  # noqa: F401
+        from pathlib import Path as _P
+        self.tmp = _P(tempfile.mkdtemp(prefix="a4_atomic_"))
+        self.target = self.tmp / "config.json"
+
+    def test_locked_write_roundtrip(self) -> None:
+        import config as _cfg
+
+        def do_write(topic: str) -> bool:
+            from models import SessionConfig
+            c = SessionConfig()
+            c.topic = topic
+            return _cfg.save_config(c, path=self.target, include_secrets=False)
+
+        self.assertTrue(do_write("原子写A"))
+        raw = self.json.loads(self.target.read_text(encoding="utf-8"))
+        self.assertEqual(raw["topic"], "原子写A")
+        # 锁文件应已清理
+        lock = self.tmp / ".config.lock"
+        self.assertFalse(lock.exists(), "锁文件应在写入后清理")
+
+    def test_concurrent_writes_no_corruption(self) -> None:
+        import config as _cfg
+        import threading
+
+        errs: list[str] = []
+
+        def w(i: int) -> None:
+            try:
+                from models import SessionConfig
+                c = SessionConfig()
+                c.topic = f"并发{i}"
+                _cfg.save_config(c, path=self.target, include_secrets=False)
+            except Exception as e:  # noqa: BLE001
+                errs.append(str(e))
+
+        threads = [threading.Thread(target=w, args=(i,)) for i in range(15)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errs, [])
+        # 最终文件 JSON 完整可解析（无残片）
+        raw = self.json.loads(self.target.read_text(encoding="utf-8"))
+        self.assertIn(raw["topic"], {f"并发{i}" for i in range(15)})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

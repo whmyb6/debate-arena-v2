@@ -15,6 +15,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import tempfile
+import threading
 from pathlib import Path
 
 from models import SessionConfig, SpeakerConfig, mask_secret
@@ -23,6 +25,85 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "config.json"
 SECRETS_PATH = ROOT / "secrets.dat"
 LOG_DIR = ROOT / "logs"
+
+
+# --------------------------------------------------------------------------
+# 跨进程原子写（A4：多任务/多会话并发写 config.json 的竞态收敛）
+# --------------------------------------------------------------------------
+# 写入统一收敛到 save_config：先写同目录临时文件 + 跨进程互斥锁，再
+# 原子 replace。杜绝「A 写一半、B 读到残片」或「B 覆盖 A 的整段内容」。
+# 跨进程锁用创建独占锁文件（O_EXCL）实现，避免额外依赖第三方库
+# （portalocker/msvcrt 在 Windows 可用，但 O_EXCL 方案跨平台且零依赖）。
+_CONFIG_WRITE_LOCK = threading.Lock()
+_CONFIG_LOCK_FILE = ROOT / ".config.lock"
+
+
+def _locked_write_text(target: Path, text: str) -> None:
+    """带跨进程互斥的原子写：临时文件 + 锁 + rename。
+
+    - 进程内：threading.Lock 防同进程多线程并发写；
+    - 跨进程：独占创建 .config.lock 文件（O_EXCL），获取失败时短忙等重试；
+    - 原子性：写同目录 .tmp 文件后 os.replace（同卷 rename 原子，不会出现残片）。
+    """
+    with _CONFIG_WRITE_LOCK:
+        # 跨进程互斥：尝试独占创建锁文件
+        deadline = _monotonic() + 5.0
+        lock_fd: int | None = None
+        while lock_fd is None:
+            try:
+                lock_fd = os.open(
+                    str(_CONFIG_LOCK_FILE),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o644,
+                )
+            except FileExistsError:
+                if _monotonic() >= deadline:
+                    # 锁超时：锁文件可能来自崩溃残留，直接覆盖写入（最后写者胜）
+                    try:
+                        _CONFIG_LOCK_FILE.unlink()
+                    except OSError:
+                        pass
+                    lock_fd = os.open(
+                        str(_CONFIG_LOCK_FILE),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o644,
+                    )
+                    if lock_fd is None:
+                        break
+                else:
+                    import time as _t
+
+                    _t.sleep(0.05)
+            except OSError:
+                break
+        try:
+            # 同目录临时文件 → 原子替换（Windows 上 os.replace 覆盖现文件）
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".config-", suffix=".tmp", dir=str(target.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp_name, target)
+            finally:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        finally:
+            # 释放跨进程锁
+            if lock_fd is not None:
+                os.close(lock_fd)
+            try:
+                _CONFIG_LOCK_FILE.unlink()
+            except OSError:
+                pass
+
+
+def _monotonic() -> float:
+    import time as _t
+
+    return _t.monotonic()
 
 
 # --------------------------------------------------------------------------
@@ -188,8 +269,10 @@ def save_config(
     target = Path(path) if path else CONFIG_PATH
     try:
         data = config.to_dict(mask=True)
-        target.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        # A4：原子写 + 跨进程互斥（临时文件 + 锁 + rename），
+        # 杜绝多进程并发写 config.json 的竞态/残片覆盖。
+        _locked_write_text(
+            target, json.dumps(data, ensure_ascii=False, indent=2)
         )
     except OSError:
         return False

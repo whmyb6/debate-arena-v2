@@ -25,6 +25,22 @@
         此前按目录 mtime 排序，启动失败留下的空壳目录会盖过真实断点，
         导致 --resume 被跳过、每次都 --auto-start 从零开新会话；
       · 实测修复后 v2 正确带 --resume 13-55-43_117 恢复（第 25 轮）。
+  - 2.7.2 本次迭代修改（y +1，A1/A2/A4 架构加固）：
+      · A2 后台线程硬超时看门狗：C 评估/摘要线程超过 480s 强制放弃等待，
+        主循环不再被悬挂线程拖住（发 log 事件留痕，daemon 线程自然回收）；
+      · A4 config 写入统一收敛原子化：save_config 走同目录临时文件 +
+        跨进程 .config.lock（O_EXCL）+ os.replace，杜绝多进程并发写
+        config.json 竞态/残片；
+      · 修复 R6 残留缺口：gui _on_start 的 autosave 也遵守 --config 独立
+        配置路径，子任务启动不再污染全局 config.json；
+      · 修复测试断言缺陷：test_parallel_c_and_a 取「第一次 C」而非
+        「最后一次 C」（judge_interval=3 + 6 轮时最后一次 C 后无 A）。
+  - 2.7.1 本次迭代修改（y +1，评估后 11 项优化）：
+      · Journal._recover_last_seq 改尾部逆序扫描 + events.seq 游标（O(1)）；
+      · events.jsonl 超 50MB 自动轮转归档（保留 10 份）；
+      · 管理器 Win32 命名互斥体单实例锁；
+      · 子进程 CREATE_BREAKAWAY_FROM_JOB 防 Job Object 回收；
+      · 子任务独立 config.json + --config 隔离。
   - 2.6.1 本次迭代修改（y +1，对话区文字对比度修复）：
       · A/B 正文色提亮（#8ecbff→#c4e6ff、#9ce7b5→#d2f5dd），
         深底 #0d0f12 上 WCAG 对比度 11.09:1→14.72:1（A）、13.26:1→16.31:1（B）；
@@ -70,7 +86,7 @@
 """
 
 APP_NAME = "大模型对话博弈系统 v2"
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -79,14 +95,16 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 # 规则：
 #   - patch(y)：修改一个功能 / 修复一个 bug；
 #   - minor(x)：新增一个功能（y 归零）。
-# 当前版本 1.0.1：
+# 当前版本 1.0.2：
+#   - 1.0.2（2026-12-02，A1）：进程生命周期集成验证脚本
+#     tools/verify_process_lifecycle.py（真实进程拉起+存活断言+单实例验证）；
 #   - 1.0.1（2026-12-02，评估 R2/R3/R5/R6）：单实例锁、子进程防 Job Object 回收、
 #     poll_once 状态收敛、子任务独立配置隔离；
 #   - 1.0.0 初始版：多任务管理模块（manager_gui + task_runner）独立版本号，
 #     tasks.json 引入 schema_version + manager_version 版本控制字段；
 #     窗口标题/界面显示管理器版本。
 # --------------------------------------------------------------------------
-MANAGER_VERSION = "1.0.1"
+MANAGER_VERSION = "1.0.2"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )

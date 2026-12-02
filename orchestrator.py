@@ -114,6 +114,16 @@ class Orchestrator:
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
         self._judgement_count = 0
+        # A2：C 评估/摘要等后台线程的单次硬超时（秒）。单次模型调用默认 120s
+        # 超时、网关双阶段 180s 上限，但重试串行叠加/流死亡可能让线程悬挂更久；
+        # 看门狗超过该时间即强制放弃，保证会话侧线程恒可收敛、不堆积。
+        self._BG_HARD_TIMEOUT = 480.0
+        # A2：后台线程启动时刻登记表（线程名 → 启动时间戳），供看门狗判定。
+        self._bg_started_at: dict[str, float] = {}
+        # A2：记录被看门狗强制放弃过的线程名（避免同一线程重复记日志刷屏）
+        self._bg_abandoned: set[str] = set()
+        # A2：后台线程登记表并发访问锁
+        self._bg_lock = threading.Lock()
         #: 是否为"连续失败自动暂停"（True）而非用户手动暂停（False）。
         #: 仅自动暂停才启用"每隔 N 秒检测链接、恢复后自动继续"。
         self._auto_pause = False
@@ -418,6 +428,17 @@ class Orchestrator:
                 # 等它结束再做本轮（避免评估基于不完整快照，且线程不堆积）。
                 if self._judicator_thread is not None:
                     self._judicator_thread.join(timeout=0.05)
+                    # A2：超过硬超时仍未结束 → 放弃等待并清理引用，主循环继续。
+                    if self._judicator_thread.is_alive():
+                        name = self._judicator_thread.name or "judicator-c"
+                        if self._bg_check_watchdog(name, self._judicator_thread):
+                            self._emit("log", {
+                                "message": (
+                                    "C 评估线程「%s」超时未收敛，已放弃等待，"
+                                    "主循环继续运行（评估结果将不同步显示）。" % name
+                                )
+                            })
+                            self._judicator_thread = None
                 # 摘要线程收敛检查（方案A）：若上一轮异步摘要仍占坑，
                 # 用短超时轮询等待——摘要通常远快于 A/B 调用，几乎无感知。
                 self._join_summary_thread(timeout=0.05)
@@ -455,6 +476,12 @@ class Orchestrator:
         # 会话结束前收敛最后一批异步 C 评估线程 + 后台摘要线程（方案A）
         if self._judicator_thread is not None:
             self._judicator_thread.join(timeout=15.0)
+            # A2：硬超时看门狗——会话结束也绝不让悬挂线程拖住退出流程
+            if self._judicator_thread.is_alive():
+                self._bg_check_watchdog(
+                    self._judicator_thread.name or "judicator-c",
+                    self._judicator_thread,
+                )
             self._judicator_thread = None
         self._join_summary_thread(timeout=15.0)
         self.journal.log_event("session_end", turns=turn_index)
@@ -546,6 +573,44 @@ class Orchestrator:
         finally:
             self._bind_c_stream(None)
 
+    # -- A2 后台线程硬超时看门狗 ------------------------------------------
+
+    def _bg_mark_started(self, name: str) -> None:
+        """登记后台线程启动时刻（A2 看门狗判定基准）。"""
+        with self._bg_lock:
+            self._bg_started_at[name] = time.monotonic()
+            self._bg_abandoned.discard(name)
+
+    def _bg_check_watchdog(self, name: str, thread: threading.Thread | None) -> bool:
+        """检查指定后台线程是否超过硬超时；超时则记录并返回 True。
+
+        返回 True 表示该线程已被判定为悬挂（调用方应放弃等待并继续）。
+        只做日志与丢弃标记，不强制杀线程（daemon 线程随进程退出自然回收，
+        防止在共享锁上误杀导致状态损坏）。
+        """
+        if thread is None or not thread.is_alive():
+            with self._bg_lock:
+                self._bg_started_at.pop(name, None)
+            return False
+        with self._bg_lock:
+            started = self._bg_started_at.get(name)
+        if started is None or name in self._bg_abandoned:
+            return False
+        # 线程存活但已运行超过硬超时：视为悬挂，日志留痕后放弃等待
+        if time.monotonic() - started >= self._BG_HARD_TIMEOUT:
+            with self._bg_lock:
+                if name in self._bg_abandoned:
+                    return True
+                self._bg_abandoned.add(name)
+            self._emit("log", {
+                "message": (
+                    f"后台线程「{name}」运行超过 {int(self._BG_HARD_TIMEOUT)}s "
+                    "硬超时，已强制放弃等待（线程随进程回收，不影响主循环）。"
+                )
+            })
+            return True
+        return False
+
     def _judge_if_due(self, turn_index: int) -> None:
         """按 judge_interval 调用评估方 C（失败不阻断）。
 
@@ -577,6 +642,7 @@ class Orchestrator:
             name=f"judicator-c-turn{turn_index}",
             daemon=True,
         )
+        self._bg_mark_started(self._judicator_thread.name)
         self._judicator_thread.start()
 
     def _bind_c_stream(self, turn_index: int | None) -> None:
@@ -694,22 +760,34 @@ class Orchestrator:
 
     # -- 异步摘要（方案A） ------------------------------------------------
 
-    def _join_summary_thread(self, timeout: float = 0.05) -> None:
+    def _join_summary_thread(self, timeout: float = 0.05) -> bool:
         """短超时轮询等待后台摘要线程结束（幂等）。
 
         摘要线程通常远快于 A/B 模型调用：B 回答期间累积的缺失块
         在下一轮 A 调用尚未结束前就已补完，因此几乎不产生阻塞。
         仅当摘要恰好与 A 调用同时结束、又新产生缺失块时才会短暂等待。
+        A2：超过硬超时返回 False（调用方决定是否放弃等待）。
         """
         with self._summary_lock:
             t = self._summary_thread
         if t is None or not t.is_alive():
-            return
+            with self._summary_lock:
+                if self._summary_thread is t:
+                    self._summary_thread = None
+            return True
+        if self._bg_check_watchdog(t.name if t.name else "summary-background", t):
+            with self._summary_lock:
+                if self._summary_thread is t:
+                    self._summary_thread = None
+                    self._summary_running = False
+            return False
         t.join(timeout=timeout)
         if not t.is_alive():
             with self._summary_lock:
                 if self._summary_thread is t:
                     self._summary_thread = None
+            return True
+        return True
 
     def _maybe_summarize_async(self, interval: int) -> None:
         """检查并补齐窗口外摘要块；模型调用在后台线程执行，不阻塞主循环。
@@ -747,6 +825,7 @@ class Orchestrator:
             self._summary_thread = threading.Thread(
                 target=_worker, name="summary-background", daemon=True
             )
+            self._bg_mark_started(self._summary_thread.name)
             self._summary_thread.start()
 
     def _async_summarizer_callable(self, raw_text: str) -> str | None:

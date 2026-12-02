@@ -503,8 +503,14 @@ class MainWindow(QMainWindow):
 
         self.autosave_on_start = True
 
-        self.config = (self._CLI_CONFIG.copy() if self._CLI_CONFIG is not None
-                       else load_config())
+        # R6 修复：_CLI_CONFIG 是会话隔离配置，用 deepcopy 拷贝——
+        # dataclass 没有 copy() 方法，直接调用会 AttributeError 导致子进程
+        # 秒退（「子任务打开后自动退出」根因）。
+        if self._CLI_CONFIG is not None:
+            import copy as _copy_mod
+            self.config = _copy_mod.deepcopy(self._CLI_CONFIG)
+        else:
+            self.config = load_config()
         self._config_path = None  # R6：子任务独立配置路径（保存时写回该文件，不碰全局）
         self.orchestrator = None
         self._current_mode: DebateMode = self.config.mode
@@ -825,7 +831,9 @@ class MainWindow(QMainWindow):
         self.config = cfg
         self._current_mode = cfg.mode
         if self.autosave_on_start:
-            save_config(cfg)
+            # R6+A4：子任务（--config 独立配置）保存写回独立文件，绝不触碰
+            # 全局 config.json；无独立配置时才写全局（原子写+跨进程锁）。
+            save_config(cfg, path=self._config_path or None)
 
         self._history_md.clear()
         self._history_md_c.clear()
