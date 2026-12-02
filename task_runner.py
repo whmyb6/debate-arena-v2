@@ -43,10 +43,12 @@ class TaskSpec:
     name: str
     topic: str
     mode: str = "brainstorm"
-    max_turns: int = 20
+    max_turns: int = 0       # 0 = 无限（永久执行）；>0 = 达到新增轮数后优雅停止
     managed_by: str = "runner"   # runner=本模块启动 / adopted=纳管的外部进程
     auto_start: bool = True      # 调度器是否自动拉起（resumable 默认 False，手动启动）
+    permanent: bool = True       # 永久守护：进程退出（含异常/正常完成）后自动重启续跑
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    restart_count: int = 0       # 连续崩溃/退出次数（重启保护用，不落盘）
 
     def to_dict(self) -> dict:
         return {
@@ -57,6 +59,7 @@ class TaskSpec:
             "max_turns": self.max_turns,
             "managed_by": self.managed_by,
             "auto_start": self.auto_start,
+            "permanent": self.permanent,
             "created_at": self.created_at,
         }
 
@@ -73,9 +76,10 @@ class TaskSpec:
             name=str(d.get("name", "")),
             topic=str(d.get("topic", "")),
             mode=str(d.get("mode", "brainstorm")),
-            max_turns=int(d.get("max_turns", 20)),
+            max_turns=int(d.get("max_turns", 0)),
             managed_by=managed_by,
             auto_start=auto_start,
+            permanent=bool(d.get("permanent", True)),
             created_at=str(d.get("created_at", "")),
         )
 
@@ -229,6 +233,24 @@ class TaskRunner:
                     # 会话）自动拉起——实现「重启后恢复到退出前状态」。
                     if st.spec.managed_by == "gui" and saved_status == "running":
                         st.status = "waiting"
+                    # 永久守护（跨进程崩溃恢复）：gui 永久任务上次 finished/
+                    # error（进程退出）且未在管理器字典里留下 stopped 标记时，重启后
+                    # 恢复为 waiting 由调度器自动续跑（permanent 语义：尽量保持运行）。
+                    if (st.spec.permanent
+                            and st.spec.managed_by in ("gui",)
+                            and saved_status in ("finished", "error")):
+                        st.status = "waiting"
+                        st.error = None
+                    # 永久守护续跑（resumable 断点会话）：上次 running 且永久执行时，
+                    # 管理器重启后自动恢复续跑（--resume-session 幂等续点，不重复拉起，
+                    # 从 last_turn+1 继续）——满足「主会话也永久执行、不限次数」。
+                    # 因 resumable 的 auto_start 恒为 False，这里用 manual_start 打
+                    # 「恢复通行证」，由 _run_pending 的 auto/manual 任一条件拉起。
+                    if (st.spec.permanent
+                            and st.spec.managed_by == "resumable"
+                            and saved_status == "running"):
+                        st.status = "waiting"
+                        st.manual_start = True
                 self._logger.info("从 %s 载入 %d 条任务定义", tasks_file.name, len(self._states))
         except Exception as e:  # noqa: BLE001
             self._logger.warning("载入 %s 失败（忽略）: %s", TASKS_FILE.name, e)
@@ -287,10 +309,12 @@ class TaskRunner:
     # 任务增删（runner 管理）
     # ------------------------------------------------------------------
     def add_task(self, name: str, topic: str, mode: str = "brainstorm",
-                 max_turns: int = 20, *, managed_by: str = "runner") -> TaskSpec:
+                 max_turns: int = 0, *, managed_by: str = "runner",
+                 permanent: bool = True) -> TaskSpec:
         task_id = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{len(self._states) + 1:02d}"
         spec = TaskSpec(task_id=task_id, name=name, topic=topic, mode=mode,
-                        max_turns=max_turns, managed_by=managed_by)
+                        max_turns=max_turns, managed_by=managed_by,
+                        permanent=permanent)
         with self._lock:
             self._states[task_id] = TaskState(spec=spec)
             self._wake.set()
@@ -326,8 +350,24 @@ class TaskRunner:
         )
         with self._lock:
             old = self._states.get(task_id)
-            if old is not None and old.status == "running":
-                return None   # 已在运行，避免重复拉起
+            if old is not None:
+                # 已在任务清单中（含 _load_tasks 恢复的断点任务）：
+                # ① running → 幂等返回（已在运行/正在恢复）
+                # ② 永久任务且已获恢复授权（manual_start）→ 保留其排队状态，
+                #    不重建、不打断「管理器重启后自动续跑」语义
+                # ③ 其他（waiting/stopped/error 且未曾授权）→ 更新定义字段
+                #    （topic/mode/max_turns）但不上移状态，保持原 waiting
+                if old.status == "running":
+                    return old.spec
+                if old.manual_start and old.spec.permanent:
+                    self._wake.set()
+                    self._save_tasks()
+                    return old.spec
+                old.spec.topic = spec.topic or old.spec.topic
+                old.spec.mode = spec.mode or old.spec.mode
+                old.spec.max_turns = spec.max_turns if spec.max_turns else old.spec.max_turns
+                self._save_tasks()
+                return old.spec
             st = TaskState(spec=spec, status="waiting", log_dir=sdir)
             self._states[task_id] = st
             self._wake.set()
@@ -652,6 +692,7 @@ class TaskRunner:
                 self._running_count += 1
                 st.status = "running"
                 st.manual_start = False
+                st.spec.restart_count = 0   # 成功排入运行，清零崩溃计数
                 st.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if st.spec.managed_by == "resumable":
                     # 断点恢复任务：日志目录=原会话目录（已在 resume_task 赋值），
@@ -765,7 +806,19 @@ class TaskRunner:
                 sess_name = st.spec.task_id[len("legacy-"):]
             if sess_name is None:
                 sess_name = st.spec.task_id
-            cmd = [str(VENV_PYTHON), str(CLI_ENTRY), "--resume-session", sess_name]
+            # cli.py --resume-session 期望「logs/<会话目录>」形式的相对路径
+            # （Path(args.resume_session) 直接解析，不自动拼 logs/ 前缀）。
+            # 优先用 log_dir 的完整相对路径（logs/<sess>），保证 cwd=PROJECT_DIR
+            # 下解析正确；runner_logs 下的会话（gui 子任务断点）传绝对路径。
+            if st.log_dir is not None and st.log_dir.is_dir():
+                if PROJECT_DIR in st.log_dir.parents:
+                    rel = st.log_dir.relative_to(PROJECT_DIR)
+                    sess_arg = str(rel)
+                else:
+                    sess_arg = str(st.log_dir)
+            else:
+                sess_arg = f"logs/{sess_name}"
+            cmd = [str(VENV_PYTHON), str(CLI_ENTRY), "--resume-session", sess_arg]
             if st.spec.max_turns > 0:
                 cmd += ["--max-turns", str(st.spec.max_turns)]
             return cmd
@@ -841,39 +894,57 @@ class TaskRunner:
                       if st.status == "running" and not st.adopted]
         for st in states:
             # gui 任务：进程可能 re-exec 换解释器（venv pythonw → Python311 pythonw），
-            # Popen 原始句柄退出不代表任务结束。改用会话目录 events 活跃度判断：
-            # 最新会话 state.json / events.jsonl 若超过 STALE_AFTER_SECONDS 未更新
-            # 且原始进程已退出，才判定任务结束。
+            # Popen 原始句柄退出不代表任务结束。以「进程树活性 + 会话 events 活跃度」
+            # 双判据：pid 已知时优先看整棵进程树（含 re-exec 子进程），整树死亡即
+            # 任务结束（无需等 STALE 窗口，永久守护立即重启）；pid 未知（管理器重启
+            # 句柄丢失）时退化为 events 活跃度（20 分钟停滞判定，防误杀仍在写盘进程）。
             if st.spec.managed_by == "gui":
                 if st.proc is not None and st.proc.poll() is None:
                     continue  # 原始进程还活着
-                # PID 活性检测（覆盖管理器重启后 Popen 句柄丢失的情况）：
-                # pid 已知且进程已死 → 任务真结束（re-exec 子进程也算 pid 树，
-                # 用 events 活跃度兜底：即使 pid 死亡也可能有子进程仍在写）。
-                pid_alive = False
+                tree_alive = False
                 if st.pid:
-                    alive = self._pid_alive_batch([st.pid])
-                    pid_alive = st.pid in alive
-                # 原始进程已退 / 句柄丢失：检查会话是否仍在活跃写入
-                sess = self._latest_gui_session(st.log_dir)
+                    tree_alive = self._pid_tree_alive([int(st.pid)]) != set()
+                if tree_alive:
+                    continue  # 进程树（含 re-exec 子进程）仍在运行
+                # pid 未知（Popen 句柄丢失）：检查会话是否仍在活跃写入
                 sess_alive = False
-                if sess is not None:
-                    ev = sess / "events.jsonl"
-                    try:
-                        if ev.exists() and time.time() - ev.stat().st_mtime <= STALE_AFTER_SECONDS:
-                            sess_alive = True  # re-exec 子进程仍在写入，任务进行中
-                    except OSError:
-                        pass
-                if pid_alive or sess_alive:
-                    continue  # 进程（或 re-exec 子进程）仍在运行
-                # 进程退出 + 会话停滞 → 真正结束
+                if st.pid is None:
+                    sess = self._latest_gui_session(st.log_dir)
+                    if sess is not None:
+                        ev = sess / "events.jsonl"
+                        try:
+                            if ev.exists() and time.time() - ev.stat().st_mtime <= STALE_AFTER_SECONDS:
+                                sess_alive = True  # re-exec 子进程仍在写入，任务进行中
+                        except OSError:
+                            pass
+                if sess_alive:
+                    continue  # 无 pid 证据但会话活跃，任务进行中
+                # 进程树已亡（或无 pid 且会话停滞）→ 真正结束
                 if st.proc is not None and st.proc.poll() is not None:
                     self._finalize_task(st, st.proc.returncode)
                 else:
-                    st.status = "stopped"
-                    st.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    st.proc = None
-                    self._running_count = max(0, self._running_count - 1)
+                    # Popen 句柄丢失（如管理器重启后）但 PID 已死、会话停滞：
+                    # 永久任务（permanent=True）直接置 waiting 由调度器以续跑模式
+                    # 自动拉起（_finalize_task 的永久守护不经过这里——Popen 句柄
+                    # 缺失时不会走到它，因此在此兜底）；非永久任务收敛为 stopped。
+                    if (st.spec.permanent
+                            and st.spec.managed_by in ("gui", "resumable")):
+                        st.status = "waiting"
+                        st.started_at = None
+                        st.pid = None
+                        st.proc = None
+                        st.manual_start = False
+                        self._running_count = max(0, self._running_count - 1)
+                        self._logger.info(
+                            "任务 %s 进程已退出（Popen 句柄缺失），永久守护自动续跑",
+                            st.spec.task_id)
+                        self._wake.set()
+                    else:
+                        st.status = "stopped"
+                        st.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        st.proc = None
+                        st.pid = None
+                        self._running_count = max(0, self._running_count - 1)
                     self._save_tasks()
                 continue
             proc = st.proc
@@ -930,6 +1001,38 @@ class TaskRunner:
             self._logger.debug("PID 探测不可用: %s", e)
             return set(pids)   # 无法探测时假设存活，避免误判
 
+    def _pid_tree_alive(self, pids: list[int]) -> set[int]:
+        """探测 pid 及其全部子孙进程的存活（用于 gui 任务进程树判定）。
+
+        gui 子任务存在 venv shim（pythonw → 系统 pythonw）链式拉起，
+        单个 pid（shim）可能已退出但子进程（真实 GUI）仍在跑；反过来
+        shim 存活但子进程已死也算任务结束。以「进程树任一代存活」为准，
+        覆盖 re-exec / shim / 双击拉起的全场景。
+        """
+        if not pids:
+            return set()
+        try:
+            expr = " -or ".join([f"$_.ProcessId -eq {p}" for p in pids])
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"$all = Get-CimInstance Win32_Process; "
+                 f"$start = @($all | Where-Object {{ {expr} }} | ForEach-Object {{ $_.ProcessId }}); "
+                 f"$current = $start; "
+                 f"while ($true) {{ "
+                 f"  $children = @($all | Where-Object {{ $current -contains $_.ParentProcessId }} | ForEach-Object {{ $_.ProcessId }}); "
+                 f"  if ($children.Count -eq 0) {{ break }}; "
+                 f"  $start = @($start) + @($children); $current = @($children); "
+                 f"}}; "
+                 f"$start | Sort-Object -Unique"],
+                capture_output=True, text=True, timeout=20, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            return {int(x) for x in out.split() if x.isdigit()}
+        except Exception as e:  # noqa: BLE001
+            self._logger.debug("进程树探测不可用: %s", e)
+            # 兜底：只探原始 pid 是否存在（进程树能力缺失时保守为「根进程存活」）
+            return self._pid_alive_batch(pids)
+
     def _finalize_task(self, st: TaskState, rc: int) -> None:
         tail = ""
         try:
@@ -940,12 +1043,48 @@ class TaskRunner:
             pass
         self._refresh_stats(st, tail)
         with self._lock:
-            st.status = "finished" if rc == 0 else ("error" if st.status != "stopped" else "stopped")
-            if st.status == "error" and not st.error:
+            final_status = "finished" if rc == 0 else ("error" if st.status != "stopped" else "stopped")
+            st.status = final_status
+            if final_status == "error" and not st.error:
                 st.error = f"退出码 {rc}"
             st.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             st.proc = None
+            st.pid = None
             self._running_count = max(0, self._running_count - 1)
+            # == 永久守护 ==
+            # 任务以「永久执行」模式运行（permanent=True）且退出非用户手动停止
+            # （stopped=用户点了停止/关闭）时，自动置回 waiting 由调度器重新拉起
+            # 续跑——实现「进程退出自动重启、不限次数地尽量保持运行」。
+            # 若最后一次退出即为用户显式停止，则尊重用户意愿不再自动拉起。
+            # 重启计数保护：连续 3 次「秒退」（退出距启动 <60s）视为崩溃循环，
+            # 停止自动重启并置 error，避免配置错误（如模型未配置）时无限空转。
+            auto_restart = (
+                st.spec.permanent
+                and final_status != "stopped"
+                and st.spec.managed_by in ("gui", "resumable")
+                and not st.manual_start
+            )
+            if auto_restart:
+                secs = 3600.0
+                if st.started_at:
+                    try:
+                        from datetime import datetime as _dt
+                        secs = (_dt.now() - _dt.strptime(st.started_at, "%Y-%m-%d %H:%M:%S")).total_seconds()
+                    except Exception:  # noqa: BLE001
+                        secs = 3600.0
+                st.spec.restart_count = st.spec.restart_count + 1
+                if st.spec.restart_count >= 3 and secs < 60:
+                    st.status = "error"
+                    st.error = f"连续 {st.spec.restart_count} 次快速退出（<60s），停止自动重启"
+                    self._logger.warning("任务 %s 连续快速退出，熔断停止自动重启", st.spec.task_id)
+                    self._save_tasks()
+                else:
+                    st.status = "waiting"
+                    st.manual_start = False
+                    st.started_at = None
+                    self._logger.info("任务 %s 已退出（rc=%s, status=%s），永久守护自动续跑",
+                                      st.spec.task_id, rc, final_status)
+                    self._wake.set()
             self._save_tasks()
         self._logger.info("任务 %s 结束 rc=%s status=%s", st.spec.task_id, rc, st.status)
 

@@ -44,7 +44,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--topic", default=None, help="辩题/头脑风暴主题（覆盖 config.json）")
     p.add_argument("--mode", choices=["debate", "brainstorm"], default=None,
                    help="运行模式（默认读 config.json）")
-    p.add_argument("--max-turns", type=int, default=20, help="最多运行轮数")
+    p.add_argument("--max-turns", type=int, default=0,
+                   help="最多运行轮数（0=无限；断点恢复时以「断点前累计轮数」为基数，"
+                        "0 表示永久执行，达到上限后由看门狗优雅停止）")
     p.add_argument("--judge-interval", type=int, default=None, help="C 评估间隔（轮），0=关闭")
     p.add_argument("--window", type=int, default=None, help="滑动窗口轮数")
     p.add_argument("--budget", type=int, default=None, help="上下文预算字符数，0=不启用")
@@ -142,9 +144,15 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
 
     def _turn_limit_watchdog(limit: int) -> None:
-        """达到 --max-turns 后优雅停止会话（Orchestrator 本身是无限对弈）。"""
+        """再跑 limit 轮后优雅停止会话（Orchestrator 本身是无限对弈）。
+
+        --max-turns 语义为「新增轮数」（增量），与断点恢复时的历史累计轮次无关：
+        base = 启动时已完成的轮数（新会话 0 / 断点恢复 = 断点轮次）。
+        """
+        base = orch.stats.turns_completed
+        target = base + limit
         while orch.is_running:
-            if orch.stats.turns_completed >= limit:
+            if orch.stats.turns_completed >= target:
                 orch.stop(immediate=False)
                 return
             if orch.state.value in ("STOPPED", "ERROR"):

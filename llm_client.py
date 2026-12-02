@@ -444,6 +444,24 @@ class LlmClient:
                     messages, cancel_event=cancel_event, on_delta=_stream_consumer,
                 )
 
+                # 流式失败自动降级（v2.7.4 稳定性增强）：
+                # 网关对 stream=true 不稳定（返回非 SSE / 无正文）时，强制以非流式
+                # (stream=False) 重试一次——非流式路径请求体不产生 SSE，兼容性最好。
+                # 仅当「本次是流式尝试」且失败原因属于流式特征时降级，避免干扰
+                # 其他重试（截断/超时/429 等仍走既有指数退避）。
+                if (not last.ok and self.stream_enabled
+                        and any(k in (last.error or "")
+                                for k in ("流式", "stream", "SSE", "正文", "event"))):
+                    self.stream_enabled = False
+                    if on_retry is not None:
+                        try:
+                            on_retry(attempt + 1, 0,
+                                     "网关流式响应异常，已自动降级为非流式重试")
+                        except Exception:
+                            pass
+                    attempt += 1
+                    continue
+
                 # 完整成功：直接返回
                 if last.ok and not last.truncated:
                     return last
