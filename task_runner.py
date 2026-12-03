@@ -228,7 +228,15 @@ class TaskRunner:
                     if d.get("log_dir"):
                         p = Path(d["log_dir"])
                         if p.is_dir():
-                            st.log_dir = p
+                            # legacy adopted 任务：只接受指向 logs/<会话目录> 的 log_dir，
+                            # 历史版本可能把它污染成 runner_logs/<id> 空壳（无 state.json），
+                            # 那种值一律丢弃、保持 _find_legacy_log_dir 解析出的真实目录。
+                            if st.spec.managed_by == "adopted" and \
+                                    st.spec.task_id.startswith("legacy-"):
+                                if p.parent.name == "logs" and (p / "state.json").exists():
+                                    st.log_dir = p
+                            else:
+                                st.log_dir = p
                     if d.get("pid"):
                         st.pid = int(d["pid"])
                     # 退出状态恢复：重启后状态（finished/stopped/error）与
@@ -1135,7 +1143,15 @@ class TaskRunner:
             st.error = None
             st.finished_at = None
             st.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if st.spec.managed_by != "resumable":
+            # 目录语义：resumable 与 legacy adopted 任务复用「原会话日志目录」，
+            # 绝不覆盖成 runner_logs/<task_id> 空壳（会丢 state.json 断点）。
+            if st.spec.managed_by == "adopted" and st.spec.task_id.startswith("legacy-"):
+                # legacy adopted：强制复位为 logs/<会话目录>（task_id 后缀即会话名），
+                # 即使 tasks.json 里 log_dir 被历史版本污染成空壳也纠正回来。
+                _real = self._find_legacy_log_dir(st.spec)
+                if _real is not None and _real.is_dir():
+                    st.log_dir = _real
+            elif st.spec.managed_by != "resumable":
                 st.log_dir = self._base_dir / "runner_logs" / st.spec.task_id
                 try:
                     st.log_dir.mkdir(parents=True, exist_ok=True)

@@ -484,6 +484,16 @@ class ManagerWindow(QMainWindow):
                     self, "无法打开",
                     "该任务还没有会话目录（尚未运行过）。\n请先启动任务，再双击打开 v2 界面。")
                 return
+        if not (sdir / "state.json").exists() and \
+                snap.get("managed_by") == "adopted" and str(snap.get("task_id", "")).startswith("legacy-"):
+            # legacy adopted 任务：log_dir 可能被历史版本污染成 runner_logs/<id> 空壳目录，
+            # 回退到 logs/<会话目录> 真实断点（task_id 的 legacy- 前缀后就是会话目录名）。
+            sess = str(snap["task_id"])[len("legacy-"):]
+            real = Path(__file__).resolve().parent / "logs" / sess
+            if (real / "state.json").exists():
+                self.statusBar().showMessage(
+                    f"已自动定位真实会话目录：{real}（原 log_dir 为空壳）", 5000)
+                sdir = real
         if not (sdir / "state.json").exists():
             QMessageBox.information(
                 self, "无法打开",
