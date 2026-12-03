@@ -56,17 +56,84 @@ class TaskRunnerTasksTest(unittest.TestCase):
         self.assertTrue(st2.manual_start)
 
     def test_run_pending_respects_concurrency(self) -> None:
-        """并发闸：max_concurrent=1 时第二个任务不被拉起。"""
+        """并发闸：max_concurrent=1 时第二个 manual_start 排队任务不被拉起；
+        同时 auto_start 任务不再被自动拉起（结构性改写：仅手动请求才拉起）。"""
         from task_runner import TaskState
         self.runner.max_concurrent = 1
         s1 = self._add("任务一")
         s2 = self._add("任务二")
+        # auto_start 默认 True 的任务不会被 _run_pending 自动拉起（新语义）
         with mock.patch.object(self.runner, "_spawn_process",
                                return_value=(mock.Mock(pid=12345), None)):
             self.runner._run_pending()
         with self.runner._lock:
-            states = [st.status for st in self.runner._states.values()]
-        self.assertEqual(sorted(states), ["running", "waiting"])
+            states1 = [st.status for st in self._runner_states()]
+        self.assertEqual(sorted(states1), ["waiting", "waiting"])
+        # 手动请求（manual_start）的任务才拉起，且受并发闸约束
+        with self.runner._lock:
+            for st in self._runner_states():
+                st.manual_start = True
+                st.status = "waiting"
+        with mock.patch.object(self.runner, "_spawn_process",
+                               return_value=(mock.Mock(pid=12345), None)):
+            self.runner._run_pending()
+        with self.runner._lock:
+            states2 = [st.status for st in self._runner_states()]
+        self.assertEqual(sorted(states2), ["running", "waiting"])
+
+    def _runner_states(self):
+        return list(self.runner._states.values())
+
+    def test_launch_independent_detaches(self) -> None:
+        """launch_independent 拉起成功后 st.proc=None（脱离托管，独立运行）。"""
+        from task_runner import TaskSpec, TaskState
+        spec = TaskSpec(task_id="li1", name="独立任务", topic="独立任务",
+                        managed_by="gui")
+        self.runner._states[spec.task_id] = TaskState(spec=spec)
+        proc = mock.Mock(pid=52345)
+        with mock.patch.object(self.runner, "_spawn_process",
+                               return_value=(proc, None)):
+            ok = self.runner.launch_independent(spec.task_id)
+        self.assertTrue(ok)
+        with self.runner._lock:
+            st = self.runner._states[spec.task_id]
+        self.assertEqual(st.status, "running")
+        self.assertEqual(st.pid, 52345)
+        self.assertIsNone(st.proc)   # 关键：脱离托管（不保存 Popen）
+
+    def test_launch_independent_failure_rolls_back(self) -> None:
+        """拉起失败 -> status=error + 并发计数回滚。"""
+        from task_runner import TaskSpec, TaskState
+        spec = TaskSpec(task_id="li2", name="失败任务", topic="失败任务",
+                        managed_by="gui")
+        self.runner._states[spec.task_id] = TaskState(spec=spec)
+        before = self.runner._running_count
+        with mock.patch.object(self.runner, "_spawn_process",
+                               return_value=(None, "启动失败: mock")):
+            ok = self.runner.launch_independent(spec.task_id)
+        self.assertFalse(ok)
+        with self.runner._lock:
+            st = self.runner._states[spec.task_id]
+        self.assertEqual(st.status, "error")
+        self.assertEqual(self.runner._running_count, before)
+
+    def test_reconcile_running_aligns(self) -> None:
+        """reconcile_running：pid 活 -> running；pid 死/未知 -> stopped。"""
+        from task_runner import TaskSpec, TaskState
+        spec_a = TaskSpec(task_id="rc1", name="活任务", topic="t", managed_by="gui")
+        self.runner._states[spec_a.task_id] = TaskState(spec=spec_a, status="running", pid=99999999)
+        spec_b = TaskSpec(task_id="rc2", name="死任务", topic="t", managed_by="gui")
+        self.runner._states[spec_b.task_id] = TaskState(spec=spec_b, status="running", pid=None)
+        with mock.patch.object(self.runner, "_pid_tree_alive",
+                               return_value={99999999}):
+            n = self.runner.reconcile_running()
+        with self.runner._lock:
+            a = self.runner._states["rc1"]
+            b = self.runner._states["rc2"]
+        self.assertEqual(n, 1)
+        self.assertEqual(a.status, "running")
+        self.assertEqual(b.status, "stopped")
+        self.assertIsNone(b.pid)
 
     def test_aggregate_events_incremental(self) -> None:
         """增量聚合只读新增字节，token 正确累计（含换行回退）。"""

@@ -231,29 +231,13 @@ class TaskRunner:
                         st.status = saved_status
                     st.turns = int(d.get("turns", 0) or 0)
                     st.total_tokens = int(d.get("total_tokens", 0) or 0)
-                    # gui 任务上次 running（管理器退出时仍在跑）：重启后恢复为
-                    # waiting 并保持 auto_start，由调度器以续跑模式（--resume 最新
-                    # 会话）自动拉起——实现「重启后恢复到退出前状态」。
-                    if st.spec.managed_by == "gui" and saved_status == "running":
-                        st.status = "waiting"
-                    # 永久守护（跨进程崩溃恢复）：gui 永久任务上次 finished/
-                    # error（进程退出）且未在管理器字典里留下 stopped 标记时，重启后
-                    # 恢复为 waiting 由调度器自动续跑（permanent 语义：尽量保持运行）。
-                    if (st.spec.permanent
-                            and st.spec.managed_by in ("gui",)
-                            and saved_status in ("finished", "error")):
-                        st.status = "waiting"
-                        st.error = None
-                    # 永久守护续跑（resumable 断点会话）：上次 running 且永久执行时，
-                    # 管理器重启后自动恢复续跑（--resume-session 幂等续点，不重复拉起，
-                    # 从 last_turn+1 继续）——满足「主会话也永久执行、不限次数」。
-                    # 因 resumable 的 auto_start 恒为 False，这里用 manual_start 打
-                    # 「恢复通行证」，由 _run_pending 的 auto/manual 任一条件拉起。
-                    if (st.spec.permanent
-                            and st.spec.managed_by == "resumable"
-                            and saved_status == "running"):
-                        st.status = "waiting"
-                        st.manual_start = True
+                    # 结构性改写：不再自动恢复/自动续跑。上次为 running 的任务
+                    # 重启后先置 stopped；真实进程是否仍在运行由 reconcile_running()
+                    # 扫描确认（独立运行的博弈进程会被重新纳管为 running）。
+                    if st.status == "running":
+                        st.status = "stopped"
+                        st.pid = None
+                        st.proc = None
                 self._logger.info("从 %s 载入 %d 条任务定义", tasks_file.name, len(self._states))
         except Exception as e:  # noqa: BLE001
             self._logger.warning("载入 %s 失败（忽略）: %s", TASKS_FILE.name, e)
@@ -262,7 +246,6 @@ class TaskRunner:
         try:
             payload = {
                 "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "heartbeat_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 # 版本控制：管理器版本 + 任务文件格式版本。
                 # schema_version 变化时旧版本管理器会给出兼容提示；
                 # manager_version 记录由哪个管理器版本写入（便于排查）。
@@ -459,8 +442,8 @@ class TaskRunner:
         return self.stop_task(task_id, force=force, remove=True)
 
     def _stop_task_locked(self, st: TaskState, *, force: bool = False) -> bool:
-        """按角色停止：adopted -> 外部进程动作；runner -> Popen 管理。"""
-        if st.adopted:
+        """按角色停止：adopted / 独立拉起(proc=None 有 pid) -> pid 进程树终止；否则 Popen。"""
+        if st.adopted or (st.proc is None and st.pid):
             return self._stop_adopted_locked(st, force=force)
         return self._stop_popen_locked(st, force=force)
 
@@ -676,11 +659,11 @@ class TaskRunner:
         self._logger.info("任务调度线程已启动（并发上限=%s）", self.max_concurrent)
 
     def _run_pending(self) -> None:
-        """把 waiting 任务启动到 running（受 max_concurrent 计数约束）。
+        """把「用户手动请求启动」的 waiting 任务拉起（保留 start_task 兼容路径）。
 
-        只自动拉起 auto_start=True 的任务（普通 runner 任务）；resumable 断点
-        恢复任务（auto_start=False）必须由 start_task() 显式启动（manual_start=True）
-        才会被拉起——保证「v2 启动权收归管理器」。
+        结构性改写：调度器不再自动拉起任何任务（auto_start 不再生效），
+        只受理 start_task() 显式打上的 manual_start 标记。博弈系统的
+        常规启动走 launch_independent()（独立拉起，不经此队列）。
         """
         with self._lock:
             candidates = [st for st in self._states.values() if st.status == "waiting"]
@@ -690,8 +673,8 @@ class TaskRunner:
                     break
                 if st.status != "waiting":
                     continue
-                # 自动任务才被调度器拉起；手动任务（manual_start）才会拉起
-                if not st.spec.auto_start and not st.manual_start:
+                # 结构性改写：仅手动请求的任务才拉起；auto_start 不再自动生效
+                if not st.manual_start:
                     continue
                 # 两阶段提交：先保留并发额度与 running 态，锁外 spawn；
                 # 结果在下一段落盘/回滚，绝不静默丢失（否则内存 running_count
@@ -889,7 +872,6 @@ class TaskRunner:
 
     def _scheduler_loop(self) -> None:
         while not self._stop.is_set():
-            self._beat()
             try:
                 self._run_pending()
                 self._poll_running()
@@ -900,22 +882,6 @@ class TaskRunner:
                 break
             self._wake.wait(timeout=5)
             self._wake.clear()
-
-    def _beat(self) -> None:
-        """调度心跳：记录本轮调度时间，每 10s 落盘 heartbeat_at。
-
-        供外部监控判断调度线程是否停摆（last beat 超过阈值即重启 manager）；
-        同时让 tasks.json.saved_at 持续刷新——本次故障「34 分钟零写入」的
-        场景将不再出现（即使调度循环被某次调用卡住，最长 10s 内必有一次写盘）。
-        """
-        self._last_beat = time.time()
-        if time.time() - self._last_beat_write >= 10:
-            self._last_beat_write = time.time()
-            with self._lock:
-                try:
-                    self._save_tasks()
-                except Exception:  # noqa: BLE001
-                    pass
 
     def poll_once(self) -> None:
         """执行一轮状态收敛（R5）：立即清理 stale 的 running 状态。
@@ -941,55 +907,35 @@ class TaskRunner:
             # 任务结束（无需等 STALE 窗口，永久守护立即重启）；pid 未知（管理器重启
             # 句柄丢失）时退化为 events 活跃度（20 分钟停滞判定，防误杀仍在写盘进程）。
             if st.spec.managed_by == "gui":
-                # venv shim → 系统 python 的派生链下，st.proc 根进程无法代表
-                # 真实 GUI。此前「poll() is None → continue」会在 shim 存活而
-                # 真实 GUI 已死时形成僵尸 running（06:49 复现）。一律以整棵
-                # 进程树活性为准（根 + 全部子孙）。
+                # 进程树已亡：用会话活跃度兜底（venv shim 的 pid 可能先退，
+                # 但真实 GUI 仍在写 live_stats/events）。
                 tree_alive = False
                 if st.pid:
                     tree_alive = self._pid_tree_alive([int(st.pid)]) != set()
                 if tree_alive:
                     continue  # 进程树（含 re-exec 子进程）仍在运行
-                # 树已亡 / pid 未知（Popen 句柄丢失）：若会话仍在活跃写入则视为存活
                 sess_alive = False
-                if st.pid is None:
-                    sess = self._latest_gui_session(st.log_dir)
-                    if sess is not None:
-                        ev = sess / "events.jsonl"
+                sess = self._latest_gui_session(st.log_dir)
+                if sess is not None:
+                    for fn in ("live_stats.json", "events.jsonl", "state.json"):
+                        p = sess / fn
                         try:
-                            if ev.exists() and time.time() - ev.stat().st_mtime <= STALE_AFTER_SECONDS:
-                                sess_alive = True  # re-exec 子进程仍在写入，任务进行中
+                            if p.exists() and time.time() - p.stat().st_mtime <= STALE_AFTER_SECONDS:
+                                sess_alive = True
+                                break
                         except OSError:
                             pass
                 if sess_alive:
-                    continue  # 无 pid 证据但会话活跃，任务进行中
-                # 进程树已亡（或无 pid 且会话停滞）→ 真正结束
-                if st.proc is not None and st.proc.poll() is not None:
-                    self._finalize_task(st, st.proc.returncode)
-                else:
-                    # Popen 句柄丢失（如管理器重启后）但 PID 已死、会话停滞：
-                    # 永久任务（permanent=True）直接置 waiting 由调度器以续跑模式
-                    # 自动拉起（_finalize_task 的永久守护不经过这里——Popen 句柄
-                    # 缺失时不会走到它，因此在此兜底）；非永久任务收敛为 stopped。
-                    if (st.spec.permanent
-                            and st.spec.managed_by in ("gui", "resumable")):
-                        st.status = "waiting"
-                        st.started_at = None
-                        st.pid = None
-                        st.proc = None
-                        st.manual_start = False
-                        self._running_count = max(0, self._running_count - 1)
-                        self._logger.info(
-                            "任务 %s 进程已退出（Popen 句柄缺失），永久守护自动续跑",
-                            st.spec.task_id)
-                        self._wake.set()
-                    else:
-                        st.status = "stopped"
-                        st.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        st.proc = None
-                        st.pid = None
-                        self._running_count = max(0, self._running_count - 1)
-                    self._save_tasks()
+                    continue  # 会话仍在写入，任务进行中
+                # 进程树已亡 + 会话停滞 → 任务结束（独立运行，不自动重启）
+                st.status = "stopped"
+                st.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                st.proc = None
+                st.pid = None
+                self._running_count = max(0, self._running_count - 1)
+                self._logger.info("任务 %s 进程已退出，置 stopped（独立运行不自动重启）",
+                                  st.spec.task_id)
+                self._save_tasks()
                 continue
             proc = st.proc
             if proc is None:
@@ -1007,6 +953,81 @@ class TaskRunner:
             rc = proc.poll()
             if rc is not None:
                 self._finalize_task(st, rc)
+
+    def launch_independent(self, task_id: str) -> bool:
+        """登记后独立拉起一个博弈进程（不托管生命周期、不受并发队列约束）。
+
+        与 start_task（排队、Popen 托管、受并发闸约束）的区别：
+        - 拉起成功后立即脱离托管：st.proc = None，只保留 pid 供监控/停止；
+        - 不占用 _running_count 排队额度（每个任务独立拉起，互不排队）；
+        - 博弈进程独立运行：管理器退出不影响它，崩溃不自动重启。
+        返回 True=拉起成功；False=失败（st.status 已置 error）。
+        """
+        with self._lock:
+            st = self._states.get(task_id)
+            if st is None:
+                return False
+            if st.status == "running" and st.pid and self._pid_alive_batch([int(st.pid)]):
+                return True  # 已在运行，幂等
+            st.status = "running"
+            st.manual_start = False
+            st.error = None
+            st.finished_at = None
+            st.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if st.spec.managed_by != "resumable":
+                st.log_dir = self._base_dir / "runner_logs" / st.spec.task_id
+                try:
+                    st.log_dir.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+            st.proc = None
+            self._running_count += 1
+        try:
+            proc, err = self._spawn_process(st)
+        except Exception as e:  # noqa: BLE001
+            proc, err = None, f"spawn 异常: {e}"
+        with self._lock:
+            if proc is None:
+                st.status = "error"
+                st.error = err
+                st.started_at = None
+                self._running_count = max(0, self._running_count - 1)
+                self._logger.warning("独立拉起任务 %s 失败: %s", task_id, err)
+            else:
+                st.pid = proc.pid
+                st.proc = None   # 立即脱离托管：不保存 Popen，改按 pid 树+会话活性监控
+                self._logger.info("独立拉起任务 %s（PID=%s）", task_id, proc.pid)
+            self._save_tasks()
+        return proc is not None
+
+    def reconcile_running(self) -> int:
+        """管理器启动时对齐真实状态：pid 已记录且进程树仍活 -> running，否则 stopped。
+
+        结构性改写：管理器不自动拉起/续跑任何任务，只把「仍在独立运行的博弈
+        进程」重新识别为 running（pid 树探测），其余归 stopped。
+        返回识别为 running 的任务数。
+        """
+        n = 0
+        with self._lock:
+            for st in self._states.values():
+                if st.spec.managed_by not in ("gui", "resumable", "adopted"):
+                    continue
+                alive = False
+                if st.pid:
+                    try:
+                        alive = int(st.pid) in self._pid_tree_alive([int(st.pid)])
+                    except Exception:  # noqa: BLE001
+                        alive = False
+                if alive:
+                    st.status = "running"
+                    n += 1
+                else:
+                    st.pid = None
+                    st.proc = None
+                    if st.status == "running":
+                        st.status = "stopped"
+            self._save_tasks()
+        return n
 
     def _poll_adopted(self) -> None:
         """adopted 任务：进程与日志活跃度探测（仅管真正的 adopted；resumable 由 Popen 管）。"""
@@ -1139,42 +1160,9 @@ class TaskRunner:
             st.proc = None
             st.pid = None
             self._running_count = max(0, self._running_count - 1)
-            # == 永久守护 ==
-            # 任务以「永久执行」模式运行（permanent=True）且退出非用户手动停止
-            # （stopped=用户点了停止/关闭）时，自动置回 waiting 由调度器重新拉起
-            # 续跑——实现「进程退出自动重启、不限次数地尽量保持运行」。
-            # 若最后一次退出即为用户显式停止，则尊重用户意愿不再自动拉起。
-            # 重启计数保护：连续 3 次「秒退」（退出距启动 <60s）视为崩溃循环，
-            # 停止自动重启并置 error，避免配置错误（如模型未配置）时无限空转。
-            auto_restart = (
-                st.spec.permanent
-                and final_status != "stopped"
-                and st.spec.managed_by in ("gui", "resumable")
-                and not st.manual_start
-            )
-            if auto_restart:
-                secs = 3600.0
-                if st.started_at:
-                    try:
-                        from datetime import datetime as _dt
-                        secs = (_dt.now() - _dt.strptime(st.started_at, "%Y-%m-%d %H:%M:%S")).total_seconds()
-                    except Exception:  # noqa: BLE001
-                        secs = 3600.0
-                st.spec.restart_count = 1 if secs >= 60 else (st.spec.restart_count + 1)
-                # 连续 5 次「秒退」（<60s）才熔断：长跑成功会重置为 1，
-                # 避免偶发一次 502 后连续被拉起（每次 <60s）误触发熔断。
-                if st.spec.restart_count >= 5 and secs < 60:
-                    st.status = "error"
-                    st.error = f"连续 {st.spec.restart_count} 次快速退出（<60s），停止自动重启"
-                    self._logger.warning("任务 %s 连续快速退出，熔断停止自动重启", st.spec.task_id)
-                    self._save_tasks()
-                else:
-                    st.status = "waiting"
-                    st.manual_start = False
-                    st.started_at = None
-                    self._logger.info("任务 %s 已退出（rc=%s, status=%s），永久守护自动续跑",
-                                      st.spec.task_id, rc, final_status)
-                    self._wake.set()
+            # 结构性改写：已移除永久守护。博弈系统独立运行，进程退出即任务
+            # 结束（stopped/finished/error），不自动重启；需要继续时由用户在
+            # 管理器手动「启动」（launch_independent）。
             self._save_tasks()
         self._logger.info("任务 %s 结束 rc=%s status=%s", st.spec.task_id, rc, st.status)
 
@@ -1336,11 +1324,8 @@ class TaskRunner:
         self._wake.set()
         if self._sched_thread is not None and self._sched_thread.is_alive():
             self._sched_thread.join(timeout=3)
-        with self._lock:
-            states = list(self._states.values())
-        for st in states:
-            if not st.adopted:   # 只停本模块启动的任务；纳管的现有 v2 保持不动
-                self._stop_task_locked(st, force=True)
+        # 结构性改写：管理器退出不终止博弈进程（独立运行）。
+        # 进程继续运行，下次启动管理器由 reconcile_running() 重新对齐状态。
         self._save_tasks()
 
 

@@ -100,7 +100,9 @@ APP_NAME = "大模型对话博弈系统 v2"
 # 永久守护：子任务不限轮次+进程退出自动重启续跑；修复 cli max-turns 断点秒退；进程树探测即时收敛；网关流式失败自动降级非流式  # 2026-12-03 bump
 # 根治调度线程死锁：子进程输出落文件不再阻塞读管道；_run_pending 两阶段提交防并发额度泄漏；gui 活性改 psutil 进程树判定；调度心跳 10s 落盘  # 2026-12-03 bump
 # 修复 GUI live_stats 原子写触发安全层删除拦截导致每2-4分钟rc=1退出循环  # 2026-12-03 bump
-VERSION = "2.7.6"
+# 结构性改写v2.8：博弈独立运行，管理器纯控制平面(建/删/监控)，移除看门狗与永久守护  # 2026-12-03 bump
+# v2.8 结构性改写：博弈系统独立运行，管理器降为纯控制平面(新建/删除/指标监控)；移除看门狗、心跳、永久守护自动重启  # 2026-12-03 bump
+VERSION = "2.8.0"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -123,7 +125,9 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 # 永久守护重启恢复逻辑（resumable 恢复通行证 + resume_task 不覆盖旧任务）  # 2026-12-03 bump
 # 调度心跳 heartbeat_at 落盘 + psutil 进程树探测  # 2026-12-03 bump
 # 同上(goroutine无关,manager侧无改动,版本同步)  # 2026-12-03 bump
-MANAGER_VERSION = "1.0.6"
+# 新架构：reconcile_running对齐/launch_independent独立拉起/最近活跃监控列  # 2026-12-03 bump
+# v1.1 管理器纯控制平面：reconcile_running 对齐、launch_independent 独立拉起、最近活跃监控列  # 2026-12-03 bump
+MANAGER_VERSION = "1.1.0"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )

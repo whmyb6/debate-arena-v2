@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import subprocess
 import sys
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -364,9 +365,9 @@ class ManagerWindow(QMainWindow):
         root.addLayout(top)
 
         # ---- 表格 ----
-        self.table = QTableWidget(0, 8)
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
-            ["任务名", "主题", "模式", "状态", "轮次", "Token", "PID", "日志目录"]
+            ["任务名", "主题", "模式", "状态", "轮次", "Token", "PID", "最近活跃", "日志目录"]
         )
         # 所有列 Interactive：用户可自由拖拽列边界调整宽度（含任务名/主题）。
         # 预设合理的初始宽度；窗口放大时保持用户设定，不强制拉伸。
@@ -374,7 +375,7 @@ class ManagerWindow(QMainWindow):
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(60)
-        for c, w in enumerate((160, 220, 64, 70, 60, 90, 70, 200)):
+        for c, w in enumerate((160, 200, 64, 70, 60, 90, 70, 84, 180)):
             self.table.setColumnWidth(c, w)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -551,15 +552,18 @@ class ManagerWindow(QMainWindow):
         if not name:
             QMessageBox.warning(self, "信息不完整", "任务名称不能为空。")
             return
-        # 任务名 = 窗口主题名（v2 子任务窗口的辩题/主题与任务名一致）；
+        # 任务名 = 窗口主题名（独立博弈窗口标题与任务名一致）；
         # 轮次 0 = 无限（由子任务窗口自行决定停止）。
-        self.runner.add_task(name=name, topic=name, mode=mode, max_turns=turns,
-                             managed_by="gui")
-        self.statusBar().showMessage(f"已创建子任务「{name}」，将打开独立 v2 窗口。", 5000)
+        spec = self.runner.add_task(name=name, topic=name, mode=mode, max_turns=turns,
+                                    managed_by="gui")
+        ok = self.runner.launch_independent(spec.task_id)
+        msg = (f"已创建并独立拉起「{name}」窗口。" if ok
+               else f"已创建「{name}」，但拉起失败（见 runner_logs/manager.log）。")
+        self.statusBar().showMessage(msg, 6000)
         QTimer.singleShot(300, self._refresh)
 
     def _on_start(self) -> None:
-        """手动启动选中的任务（主要用于断点恢复任务的续跑）。"""
+        """手动启动选中的任务（独立拉起博弈进程，续跑断点）。"""
         ids = self._selected_task_ids()
         if not ids:
             QMessageBox.information(self, "未选择", "请先选择要启动的任务。")
@@ -568,7 +572,7 @@ class ManagerWindow(QMainWindow):
         for tid in ids:
             st = self.runner.get_task(tid)
             if st and st["status"] in ("waiting", "stopped", "error"):
-                if self.runner.start_task(tid):
+                if self.runner.launch_independent(tid):
                     started += 1
                 else:
                     skipped += 1
@@ -577,7 +581,7 @@ class ManagerWindow(QMainWindow):
         self._refresh()
         if started:
             self.statusBar().showMessage(
-                f"已启动 {started} 个任务，进入运行队列。", 5000)
+                f"已独立拉起 {started} 个博弈进程。", 5000)
         else:
             self.statusBar().showMessage(
                 "所选任务无需启动（可能已在运行）。", 4000)
@@ -590,7 +594,7 @@ class ManagerWindow(QMainWindow):
         for tid in ids:
             st = self.runner.get_task(tid)
             if st and st["status"] in ("running", "waiting"):
-                self.runner.stop_task(tid, force=False)   # 优雅停止（保留任务）
+                self.runner.stop_task(tid, force=True)   # 强杀进程树（保留任务）
         self._refresh()
         self.statusBar().showMessage("已发出停止指令。", 3000)
 
@@ -600,11 +604,11 @@ class ManagerWindow(QMainWindow):
             QMessageBox.information(self, "未选择", "请先选择要删除的任务。")
             return
         if QMessageBox.question(
-            self, "确认删除", f"确认删除 {len(ids)} 个任务？运行中的任务会被停止。"
+            self, "确认删除", f"确认删除 {len(ids)} 个任务？运行中的博弈进程会被终止。"
         ) != QMessageBox.Yes:
             return
         for tid in ids:
-            self.runner.remove_task(tid, force=False)
+            self.runner.remove_task(tid, force=True)
         self._refresh()
         self.statusBar().showMessage(f"已删除 {len(ids)} 个任务。", 3000)
 
@@ -624,6 +628,7 @@ class ManagerWindow(QMainWindow):
                 str(s["turns"]),
                 f"{s['total_tokens']:,}" if s["total_tokens"] else "-",
                 str(s["pid"]) if s["pid"] else "-",
+                self._activity_label(s),
                 log_dir,
             ]
             for col, text in enumerate(items):
@@ -634,7 +639,7 @@ class ManagerWindow(QMainWindow):
                     item.setTextAlignment(Qt.AlignCenter)
                 if col == 0:
                     item.setData(Qt.UserRole, s["task_id"])
-                elif col == 7:
+                elif col == 8:
                     item.setToolTip(s["log_dir"] or "")
                 self.table.setItem(row, col, item)
         self._report_snapshot(snaps)
@@ -643,7 +648,7 @@ class ManagerWindow(QMainWindow):
         """状态栏通报：各运行窗口的轮次 + Token 汇总（每 3s 刷新一次）。"""
         running = [s for s in snaps if s["status"] == "running"]
         if not running:
-            self.lbl_hint.setText("提示：删除任务会先优雅停止其会话。")
+            self.lbl_hint.setText("提示：删除任务会终止其博弈进程。")
             return
         parts = []
         for s in running[:3]:
@@ -670,6 +675,34 @@ class ManagerWindow(QMainWindow):
         self.lbl_hint.setText(
             f"选中「{snap['name']}」 状态={status} | 轮次={turns} | Token={toks:,}"
             f" | PID={snap.get('pid') or '-'}")
+
+    @staticmethod
+    def _activity_label(snap: dict) -> str:
+        """最近活跃：取会话目录下 live_stats/events/state 最新 mtime 距今。"""
+        p = snap.get("log_dir")
+        if not p:
+            return "-"
+        try:
+            d = Path(p)
+            if snap.get("managed_by") == "gui" and d.is_dir():
+                subs = [x for x in d.iterdir() if x.is_dir()]
+                if subs:
+                    d = max(subs, key=lambda x: x.stat().st_mtime)
+            mt = 0.0
+            for fn in ("live_stats.json", "events.jsonl", "state.json"):
+                f = d / fn
+                if f.exists():
+                    mt = max(mt, f.stat().st_mtime)
+            if mt == 0:
+                return "-"
+            age = max(0, int(time.time() - mt))
+            if age < 60:
+                return f"{age}s 前 ●"
+            if age < 3600:
+                return f"{age // 60}m 前"
+            return f"{age // 3600}h 前"
+        except Exception:  # noqa: BLE001
+            return "-"
 
     @staticmethod
     def _color_for_status(status: str) -> QColor:
@@ -700,7 +733,11 @@ def run_manager() -> int:
         )
         return 0
     runner = TaskRunner(max_concurrent=2)
-    # 启动探测：正在运行的 v2 -> 纳管；无运行实例但有断点 -> 注册为可恢复任务（不自动拉起）
+    # 结构性改写：先把仍在独立运行的博弈进程重新纳管为 running（不自动拉起）
+    n_run = runner.reconcile_running()
+    if n_run:
+        runner._logger.info("管理器启动：重新纳管 %d 个仍在运行的独立博弈进程", n_run)
+    # 再探测 v2 主会话（无运行实例但有断点 -> 注册为可恢复任务）
     adopted = runner.adopt_existing()
     if adopted is None:
         logs = ROOT / "logs"
@@ -712,7 +749,7 @@ def run_manager() -> int:
     win = ManagerWindow(runner)
     win.show()
     rc = app.exec()
-    runner.shutdown()                # 只停本模块启动的子任务；纳管的现有 v2 保持运行
+    runner.shutdown()                # 不终止博弈进程（独立运行）
     return rc
 
 
