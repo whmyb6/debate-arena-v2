@@ -34,6 +34,13 @@ RUNNER_LOG_DIR = PROJECT_DIR / "runner_logs"
 TASKS_FILE = RUNNER_LOG_DIR / "tasks.json"
 STALE_AFTER_SECONDS = 20 * 60   # adopted 任务 events.jsonl 超过该时长未写新事件视为停滞
 
+# 外部控制通道：任何外部进程（含 AI 助手）只需写入该文件即可让管理器代为
+# 拉起/停止博弈子进程。关键设计：真正 spawn 的是管理器（桌面侧父链），因此
+# 子任务进程能独立存活，不随「写入方」的会话退出而消失。
+# {"action": "launch", "task_id": "..."} / {"action": "stop", "task_id": "..."}
+CONTROL_FILE = RUNNER_LOG_DIR / "control.json"
+CONTROL_DONE_FILE = RUNNER_LOG_DIR / "control.done.json"   # 每次处理后残留（供外部确认）
+
 
 @dataclass
 class TaskSpec:
@@ -831,6 +838,20 @@ class TaskRunner:
                 cmd += ["--max-turns", str(st.spec.max_turns)]
             return cmd
 
+        if st.spec.managed_by == "adopted" and st.spec.task_id.startswith("legacy-"):
+            # legacy adopted 任务：续跑原 v2 会话（logs/<会话目录>），不新开会话。
+            # 与 resumable 分支共用 --resume-session；log_dir 由 _find_legacy_log_dir
+            # 解析为 logs/<sess>（存在时），缺失则回退 logs/<sess 名>。
+            sess_name = st.spec.task_id[len("legacy-"):]
+            if st.log_dir is not None and st.log_dir.is_dir() and st.log_dir.parent.name == "logs":
+                sess_arg = str(st.log_dir.relative_to(PROJECT_DIR))
+            else:
+                sess_arg = f"logs/{sess_name}"
+            cmd = [str(VENV_PYTHON), str(CLI_ENTRY), "--resume-session", sess_arg]
+            if st.spec.max_turns > 0:
+                cmd += ["--max-turns", str(st.spec.max_turns)]
+            return cmd
+
         if st.spec.managed_by == "gui":
             # 管理器新建子任务：拉起一个**独立的 v2 GUI 实例**（复用 v2 全部模块，
             # 不新建模块）。窗口标题 = 任务名；主题/模式由管理器传入；
@@ -870,9 +891,149 @@ class TaskRunner:
             cmd += ["--log-root", str(st.log_dir)]
         return cmd
 
+    # ------------------------------------------------------------------
+    # 外部控制通道：由管理器代为拉起/停止博弈进程
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _write_control(action: str, task_id: str) -> bool:
+        """写控制请求文件（外部进程调用）。manager 轮询消费后删除。"""
+        try:
+            CONTROL_FILE.parent.mkdir(parents=True, exist_ok=True)
+            CONTROL_FILE.write_text(
+                json.dumps({"action": action, "task_id": task_id,
+                            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                           ensure_ascii=False, indent=2),
+                encoding="utf-8")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @classmethod
+    def request_launch(cls, task_id: str) -> bool:
+        """外部请求：让管理器拉起一个已有任务（写入控制文件，5s 内生效）。"""
+        return cls._write_control("launch", task_id)
+
+    @classmethod
+    def request_stop(cls, task_id: str) -> bool:
+        """外部请求：让管理器停止一个任务。"""
+        return cls._write_control("stop", task_id)
+
+    @staticmethod
+    def control_done() -> dict | None:
+        """读取最近一次控制处理的结果（用于外部确认执行成功）。"""
+        try:
+            if CONTROL_DONE_FILE.exists():
+                return json.loads(CONTROL_DONE_FILE.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _handle_control(self) -> None:
+        """轮询消费 control.json（只处理一份，处理完即删除，避免重复动作）。
+
+        核心价值：spawn 发生在管理器进程（桌面侧父链）内，子任务进程可独立
+        存活于写入方会话之外——解决「AI 沙箱内拉起即随会话回收」的问题。
+
+        支持动作：
+        - {"action": "launch",  "task_id": "..."}         单任务拉起
+        - {"action": "launch_all", "task_ids": [...]}     批量拉起（串行，避免竞态覆盖）
+        - {"action": "stop",    "task_id": "..."}         单任务停止
+        - {"action": "stop_all", "task_ids": [...]}       批量停止
+        """
+        try:
+            ctrl = CONTROL_FILE
+            if not ctrl.exists():
+                return
+            try:
+                req = json.loads(ctrl.read_text(encoding="utf-8"))
+            except Exception as e:  # noqa: BLE001
+                self._logger.warning("控制文件解析失败: %s", e)
+                try:
+                    ctrl.unlink()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            action = str(req.get("action", ""))
+            if not action:
+                self._logger.warning("控制文件缺少 action，忽略")
+                try:
+                    ctrl.unlink()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            # 归一化为 (action, task_id) 列表：单任务 / 批量统一处理
+            items: list[tuple[str, str]] = []
+            if action in ("launch_all", "stop_all"):
+                ids = req.get("task_ids") or []
+                sub_action = "launch" if action == "launch_all" else "stop"
+                for tid in ids:
+                    items.append((sub_action, str(tid)))
+            else:
+                task_id = str(req.get("task_id", ""))
+                if not task_id:
+                    self._logger.warning("控制文件缺少 task_id，忽略")
+                    try:
+                        ctrl.unlink()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+                items.append((action, task_id))
+
+            summary: list[dict] = []
+            for sub_action, task_id in items:
+                result = {"action": sub_action, "task_id": task_id, "ok": False,
+                          "detail": "",
+                          "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+                try:
+                    if sub_action == "launch":
+                        if self._states.get(task_id) is None:
+                            result["detail"] = f"任务不存在: {task_id}"
+                        elif self.launch_independent(task_id):
+                            st = self._states[task_id]
+                            now_snap = {"status": st.status, "pid": st.pid,
+                                        "turns": st.turns}
+                            result.update(ok=True, detail=f"已拉起 PID={st.pid}",
+                                          snapshot=now_snap)
+                        else:
+                            result["detail"] = "launch_independent 返回失败"
+                    elif sub_action == "stop":
+                        if self._states.get(task_id) is None:
+                            result["detail"] = f"任务不存在: {task_id}"
+                        elif self.stop_task(task_id):
+                            result.update(ok=True, detail="已请求停止")
+                        elif self._states.get(task_id, None) and \
+                                self._states[task_id].status == "stopped":
+                            result.update(ok=True, detail="任务已处于 stopped")
+                        else:
+                            result["detail"] = "stop_task 返回失败"
+                    else:
+                        result["detail"] = f"未知动作: {sub_action}"
+                except Exception as e:  # noqa: BLE001
+                    result["detail"] = f"执行异常: {e}"
+                    self._logger.error("控制动作 %s/%s 异常: %s", sub_action, task_id, e)
+                summary.append(result)
+                self._logger.info("控制动作完成: %s/%s -> %s",
+                                  sub_action, task_id, result["detail"])
+            # 先删除请求文件，再写 done 结果（避免并发重复执行）
+            try:
+                ctrl.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                CONTROL_DONE_FILE.write_text(
+                    json.dumps({"action": action, "results": summary,
+                                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                               ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            self._logger.error("处理控制文件异常: %s", e)
+
     def _scheduler_loop(self) -> None:
         while not self._stop.is_set():
             try:
+                self._handle_control()
                 self._run_pending()
                 self._poll_running()
                 self._poll_adopted()

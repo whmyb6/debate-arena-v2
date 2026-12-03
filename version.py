@@ -127,7 +127,8 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 # 同上(goroutine无关,manager侧无改动,版本同步)  # 2026-12-03 bump
 # 新架构：reconcile_running对齐/launch_independent独立拉起/最近活跃监控列  # 2026-12-03 bump
 # v1.1 管理器纯控制平面：reconcile_running 对齐、launch_independent 独立拉起、最近活跃监控列  # 2026-12-03 bump
-MANAGER_VERSION = "1.1.0"
+# v1.2 外部控制通道：control.json 轮询（manager 代为拉起/停止博弈进程，进程父链在桌面侧，解决 AI 沙箱内拉起即随会话回收）；adopted legacy 任务改 --resume-session 续跑原会话  # 2026-12-03 bump
+MANAGER_VERSION = "1.2.0"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )
