@@ -165,6 +165,9 @@ class TaskRunner:
         self._stop = threading.Event()
         self._wake = threading.Event()       # 新任务/并发变化时唤醒调度循环
         self._logger = logging.getLogger("task_runner")
+        # 调度心跳（外部监控判断调度线程是否停摆）
+        self._last_beat = time.time()
+        self._last_beat_write = 0.0
 
         # R9：base_dir 可注入（测试用临时目录，生产默认 PROJECT_DIR）
         self._base_dir = Path(base_dir) if base_dir else PROJECT_DIR
@@ -259,6 +262,7 @@ class TaskRunner:
         try:
             payload = {
                 "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "heartbeat_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 # 版本控制：管理器版本 + 任务文件格式版本。
                 # schema_version 变化时旧版本管理器会给出兼容提示；
                 # manager_version 记录由哪个管理器版本写入（便于排查）。
@@ -689,10 +693,12 @@ class TaskRunner:
                 # 自动任务才被调度器拉起；手动任务（manual_start）才会拉起
                 if not st.spec.auto_start and not st.manual_start:
                     continue
+                # 两阶段提交：先保留并发额度与 running 态，锁外 spawn；
+                # 结果在下一段落盘/回滚，绝不静默丢失（否则内存 running_count
+                # 泄漏 → 并发闸永久占满 → 所有 waiting 饿死且 tasks.json 停更）。
                 self._running_count += 1
                 st.status = "running"
                 st.manual_start = False
-                st.spec.restart_count = 0   # 成功排入运行，清零崩溃计数
                 st.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if st.spec.managed_by == "resumable":
                     # 断点恢复任务：日志目录=原会话目录（已在 resume_task 赋值），
@@ -700,18 +706,27 @@ class TaskRunner:
                     assert st.log_dir is not None, "resumable 任务缺失 log_dir"
                 else:
                     log_dir = self._base_dir / "runner_logs" / st.spec.task_id
-                    log_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        pass
                     st.log_dir = log_dir
-            proc, err = self._spawn_process(st)
+            try:
+                proc, err = self._spawn_process(st)
+            except Exception as _e:  # noqa: BLE001
+                proc, err = None, f"spawn 异常: {_e}"
             with self._lock:
                 st.proc = proc
                 if proc is None:
+                    # 拉起失败：回滚并发额度并落盘 error（两阶段回滚）
                     st.status = "error"
                     st.error = err
+                    st.manual_start = False
+                    st.started_at = None
                     self._running_count = max(0, self._running_count - 1)
                 else:
                     st.pid = proc.pid
-                    self._save_tasks()
+                self._save_tasks()
 
     @staticmethod
     def _latest_gui_session(log_dir: Path | None) -> Path | None:
@@ -760,11 +775,21 @@ class TaskRunner:
         if st.spec.managed_by != "gui" and hasattr(subprocess, "CREATE_NO_WINDOW"):
             creationflags |= subprocess.CREATE_NO_WINDOW
         try:
-            proc = subprocess.Popen(
-                cmd, cwd=str(PROJECT_DIR), creationflags=creationflags,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-            )
+            # 子进程输出落文件（<log_dir>/stdout.log），不再用 PIPE：
+            # gui 任务经 venv shim 派生真实 GUI 时，孙子进程会继承管道写端，
+            # shim 退出后写端不关闭 → _finalize_task 里 list(proc.stdout) 永久
+            # 阻塞，调度线程死锁，tasks.json 停更（7/23 停摆复现根因）。
+            log_root = Path(st.log_dir) if st.log_dir else (self._base_dir / "runner_logs" / st.spec.task_id)
+            log_root.mkdir(parents=True, exist_ok=True)
+            out_f = open(log_root / "stdout.log", "a", encoding="utf-8", errors="replace")
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(PROJECT_DIR), creationflags=creationflags,
+                    stdout=out_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+            finally:
+                out_f.close()
             return proc, None
         except Exception as e:  # noqa: BLE001
             return None, f"启动失败: {e}"
@@ -864,6 +889,7 @@ class TaskRunner:
 
     def _scheduler_loop(self) -> None:
         while not self._stop.is_set():
+            self._beat()
             try:
                 self._run_pending()
                 self._poll_running()
@@ -874,6 +900,22 @@ class TaskRunner:
                 break
             self._wake.wait(timeout=5)
             self._wake.clear()
+
+    def _beat(self) -> None:
+        """调度心跳：记录本轮调度时间，每 10s 落盘 heartbeat_at。
+
+        供外部监控判断调度线程是否停摆（last beat 超过阈值即重启 manager）；
+        同时让 tasks.json.saved_at 持续刷新——本次故障「34 分钟零写入」的
+        场景将不再出现（即使调度循环被某次调用卡住，最长 10s 内必有一次写盘）。
+        """
+        self._last_beat = time.time()
+        if time.time() - self._last_beat_write >= 10:
+            self._last_beat_write = time.time()
+            with self._lock:
+                try:
+                    self._save_tasks()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def poll_once(self) -> None:
         """执行一轮状态收敛（R5）：立即清理 stale 的 running 状态。
@@ -899,14 +941,16 @@ class TaskRunner:
             # 任务结束（无需等 STALE 窗口，永久守护立即重启）；pid 未知（管理器重启
             # 句柄丢失）时退化为 events 活跃度（20 分钟停滞判定，防误杀仍在写盘进程）。
             if st.spec.managed_by == "gui":
-                if st.proc is not None and st.proc.poll() is None:
-                    continue  # 原始进程还活着
+                # venv shim → 系统 python 的派生链下，st.proc 根进程无法代表
+                # 真实 GUI。此前「poll() is None → continue」会在 shim 存活而
+                # 真实 GUI 已死时形成僵尸 running（06:49 复现）。一律以整棵
+                # 进程树活性为准（根 + 全部子孙）。
                 tree_alive = False
                 if st.pid:
                     tree_alive = self._pid_tree_alive([int(st.pid)]) != set()
                 if tree_alive:
                     continue  # 进程树（含 re-exec 子进程）仍在运行
-                # pid 未知（Popen 句柄丢失）：检查会话是否仍在活跃写入
+                # 树已亡 / pid 未知（Popen 句柄丢失）：若会话仍在活跃写入则视为存活
                 sess_alive = False
                 if st.pid is None:
                     sess = self._latest_gui_session(st.log_dir)
@@ -986,8 +1030,24 @@ class TaskRunner:
                 self._save_tasks()
 
     def _pid_alive_batch(self, pids: list[int]) -> set[int]:
+        """批量探测 pid 是否存活（psutil 实现，免 PowerShell 全表枚举）。"""
         if not pids:
             return set()
+        alive: set[int] = set()
+        try:
+            import psutil  # type: ignore
+            for p in pids:
+                try:
+                    if psutil.pid_exists(int(p)) and psutil.Process(int(p)).status() != psutil.STATUS_ZOMBIE:
+                        alive.add(int(p))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+                except Exception:  # noqa: BLE001
+                    continue
+            return alive
+        except Exception as e:  # noqa: BLE001
+            self._logger.debug("psutil 不可用，回退 powershell 探测: %s", e)
+        # 回退：PowerShell 探测（psutil 缺失环境）
         try:
             expr = " -or ".join([f"$_.ProcessId -eq {p}" for p in pids])
             out = subprocess.run(
@@ -1007,10 +1067,37 @@ class TaskRunner:
         gui 子任务存在 venv shim（pythonw → 系统 pythonw）链式拉起，
         单个 pid（shim）可能已退出但子进程（真实 GUI）仍在跑；反过来
         shim 存活但子进程已死也算任务结束。以「进程树任一代存活」为准，
-        覆盖 re-exec / shim / 双击拉起的全场景。
+        覆盖 re-exec / shim / 双击拉起的全场景。psutil 实现（O(进程数)），
+        不再每轮全表枚举 PowerShell。
         """
         if not pids:
             return set()
+        try:
+            import psutil  # type: ignore
+            out: set[int] = set()
+            alive_set: set[int] = set()
+            for p in pids:
+                try:
+                    proc = psutil.Process(int(p))
+                except psutil.NoSuchProcess:
+                    continue
+                # 根进程自身存活
+                alive_set.add(int(p))
+                # 全部递归子孙
+                for child in proc.children(recursive=True):
+                    alive_set.add(child.pid)
+            # 返回「仍存活的根/子孙集合」（整体非空 = 树仍有进程在跑）
+            for pid in alive_set:
+                try:
+                    pr = psutil.Process(pid)
+                    if pr.status() != psutil.STATUS_ZOMBIE:
+                        out.add(pid)
+                except psutil.NoSuchProcess:
+                    continue
+            return out
+        except Exception as e:  # noqa: BLE001
+            self._logger.debug("psutil 树探测不可用，回退 powershell: %s", e)
+        # 回退：PowerShell 递归进程树
         try:
             expr = " -or ".join([f"$_.ProcessId -eq {p}" for p in pids])
             out = subprocess.run(
@@ -1036,9 +1123,10 @@ class TaskRunner:
     def _finalize_task(self, st: TaskState, rc: int) -> None:
         tail = ""
         try:
-            if st.proc and st.proc.stdout:
-                lines = list(st.proc.stdout)
-                tail = "".join(lines[-8:])[-1500:]
+            log_root = Path(st.log_dir) if st.log_dir else (self._base_dir / "runner_logs" / st.spec.task_id)
+            p = log_root / "stdout.log"
+            if p.exists():
+                tail = p.read_text(encoding="utf-8", errors="replace")[-1500:]
         except Exception:  # noqa: BLE001
             pass
         self._refresh_stats(st, tail)
@@ -1072,8 +1160,10 @@ class TaskRunner:
                         secs = (_dt.now() - _dt.strptime(st.started_at, "%Y-%m-%d %H:%M:%S")).total_seconds()
                     except Exception:  # noqa: BLE001
                         secs = 3600.0
-                st.spec.restart_count = st.spec.restart_count + 1
-                if st.spec.restart_count >= 3 and secs < 60:
+                st.spec.restart_count = 1 if secs >= 60 else (st.spec.restart_count + 1)
+                # 连续 5 次「秒退」（<60s）才熔断：长跑成功会重置为 1，
+                # 避免偶发一次 502 后连续被拉起（每次 <60s）误触发熔断。
+                if st.spec.restart_count >= 5 and secs < 60:
                     st.status = "error"
                     st.error = f"连续 {st.spec.restart_count} 次快速退出（<60s），停止自动重启"
                     self._logger.warning("任务 %s 连续快速退出，熔断停止自动重启", st.spec.task_id)

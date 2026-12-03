@@ -677,6 +677,19 @@ class ManagerWindow(QMainWindow):
 
 
 def run_manager() -> int:
+    # 运行日志落盘（pythonw 丢弃 stdout/stderr，异常必须写文件才能排查）
+    try:
+        import logging as _lg
+        _rlogs = ROOT / "runner_logs"
+        _rlogs.mkdir(parents=True, exist_ok=True)
+        _lg.basicConfig(
+            filename=str(_rlogs / "manager.log"),
+            level=_lg.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            encoding="utf-8", force=True,
+        )
+    except Exception:
+        pass
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyleSheet(DARK_QSS)
     # R2 单实例：已有管理器在运行 → 提示并退出（互斥体由首个实例持有）

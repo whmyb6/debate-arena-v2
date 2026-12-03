@@ -98,7 +98,8 @@
 
 APP_NAME = "大模型对话博弈系统 v2"
 # 永久守护：子任务不限轮次+进程退出自动重启续跑；修复 cli max-turns 断点秒退；进程树探测即时收敛；网关流式失败自动降级非流式  # 2026-12-03 bump
-VERSION = "2.7.4"
+# 根治调度线程死锁：子进程输出落文件不再阻塞读管道；_run_pending 两阶段提交防并发额度泄漏；gui 活性改 psutil 进程树判定；调度心跳 10s 落盘  # 2026-12-03 bump
+VERSION = "2.7.5"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -119,7 +120,8 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 #     窗口标题/界面显示管理器版本。
 # --------------------------------------------------------------------------
 # 永久守护重启恢复逻辑（resumable 恢复通行证 + resume_task 不覆盖旧任务）  # 2026-12-03 bump
-MANAGER_VERSION = "1.0.4"
+# 调度心跳 heartbeat_at 落盘 + psutil 进程树探测  # 2026-12-03 bump
+MANAGER_VERSION = "1.0.5"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )

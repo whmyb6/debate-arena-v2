@@ -122,11 +122,13 @@ class TaskRunnerTasksTest(unittest.TestCase):
         self.assertEqual(self.runner.get_task("d1")["status"], "stopped")
 
     def test_pid_alive_batch_parses(self) -> None:
-        """_pid_alive_batch 解析 PowerShell 输出。"""
+        """psutil 不可用时 _pid_alive_batch 回退 PowerShell 并正确解析输出。"""
         out = "100\n201\n"
-        with mock.patch("subprocess.run") as m:
-            m.return_value = mock.Mock(stdout=out)
-            got = self.runner._pid_alive_batch([100, 201, 999])
+        fake_modules = {"psutil": None}   # 使 import psutil 抛 ImportError → 走回退
+        with mock.patch.dict("sys.modules", fake_modules, clear=False):
+            with mock.patch("subprocess.run") as m:
+                m.return_value = mock.Mock(stdout=out)
+                got = self.runner._pid_alive_batch([100, 201, 999])
         self.assertEqual(got, {100, 201})
 
 
