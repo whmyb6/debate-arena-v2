@@ -102,7 +102,7 @@ def _focus_existing_manager_window() -> None:
                         _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
     user32.SetForegroundWindow(hwnd)
 
-from PySide6.QtCore import Qt, QTimer  # noqa: E402
+from PySide6.QtCore import QSettings, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -371,12 +371,17 @@ class ManagerWindow(QMainWindow):
         )
         # 所有列 Interactive：用户可自由拖拽列边界调整宽度（含任务名/主题）。
         # 预设合理的初始宽度；窗口放大时保持用户设定，不强制拉伸。
+        # 用户调整后的列宽经 QSettings 持久化，重启管理器后仍保留。
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(60)
-        for c, w in enumerate((160, 200, 64, 70, 60, 90, 70, 84, 180)):
-            self.table.setColumnWidth(c, w)
+        self._settings = QSettings("Tri-LLM-Arena", "manager-columns")
+        default_widths = (160, 200, 64, 70, 60, 90, 70, 84, 180)
+        for c, w in enumerate(default_widths):
+            saved = self._settings.value(f"col{c}", w, type=int)
+            self.table.setColumnWidth(c, max(40, int(saved)))
+        hdr.sectionResized.connect(self._on_column_resized)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -445,12 +450,13 @@ class ManagerWindow(QMainWindow):
         return sel
 
     def _on_cell_double_clicked(self, _row: int, _col: int) -> None:
-        """双击任务行 -> 直接打开 v2 版程序自身界面（gui.py --resume 该会话）。
+        """双击任务行 -> 直接显示子任务窗口（v2 gui.py），不判断目录是否存在。
 
-        复用 v2 原生 GUI 查看/操作会话，不另建详情窗口：
-        - 会话已在运行：把已打开的 v2 窗口直接前置到前台（不再弹提示框，避免双写）；
-        - 有日志目录 + state.json 的任务：用 v2 gui.py 以该会话断点恢复方式打开；
-        - 无日志目录的任务：提示先运行。
+        语义（v2.8.2 起）：无论任务处于什么状态、会话目录是否存在，双击即
+        尝试打开/前置子任务窗口：
+        - 已在运行：把已打开的 v2 窗口直接前置到前台（不重复拉起、避免双写）；
+        - 未运行：以 resume/auto-start 拉起 v2 界面（有断点续跑，无断点新开）；
+        - 目录缺失等错误在看 v2 窗口内自描述，manager 不拦截。
         """
         rows = self.table.selectionModel().selectedRows()
         if not rows:
@@ -464,73 +470,61 @@ class ManagerWindow(QMainWindow):
         if snap is None:
             QMessageBox.information(self, "未找到", "该任务已不存在。")
             return
-        log_dir = snap.get("log_dir")
-        if not log_dir:
-            QMessageBox.information(
-                self, "无法打开",
-                "该任务还没有会话目录（尚未运行过）。\n请先启动任务，再双击打开 v2 界面。")
-            return
-        sdir = Path(log_dir)
-        if snap.get("managed_by") == "gui":
-            # gui 任务的 log_dir 是日志根目录（runner_logs/<task_id>/），
-            # state.json 在最新子会话 <log_dir>/<session>/ 里——双击语义：
-            # 有最新会话 → 定位到它并 resume 续跑；无任何会话 → 交给 v2 新建。
-            latest = self.runner._latest_gui_session(sdir)
-            if latest is not None:
-                sdir = latest
-            else:
-                # 无会话目录（从未运行过）：等价于无日志目录
-                QMessageBox.information(
-                    self, "无法打开",
-                    "该任务还没有会话目录（尚未运行过）。\n请先启动任务，再双击打开 v2 界面。")
-                return
-        if not (sdir / "state.json").exists() and \
-                snap.get("managed_by") == "adopted" and str(snap.get("task_id", "")).startswith("legacy-"):
-            # legacy adopted 任务：log_dir 可能被历史版本污染成 runner_logs/<id> 空壳目录，
-            # 回退到 logs/<会话目录> 真实断点（task_id 的 legacy- 前缀后就是会话目录名）。
-            sess = str(snap["task_id"])[len("legacy-"):]
-            real = Path(__file__).resolve().parent / "logs" / sess
-            if (real / "state.json").exists():
-                self.statusBar().showMessage(
-                    f"已自动定位真实会话目录：{real}（原 log_dir 为空壳）", 5000)
-                sdir = real
-        if not (sdir / "state.json").exists():
-            QMessageBox.information(
-                self, "无法打开",
-                f"会话目录缺少 state.json（空壳目录）：\n{sdir}")
-            return
-        if snap["status"] == "running":
+        # 会话已在运行：优先前置已打开窗口，不重复拉起（避免双写同一会话）。
+        if snap.get("status") == "running":
             pid = snap.get("pid")
             if pid and _focus_v2_window(int(pid), new_title=snap["name"]):
                 self.statusBar().showMessage(
-                    f"已前置 v2 窗口（会话 {sdir.name}）", 4000)
+                    f"已前置 v2 窗口（{snap['name']}）", 4000)
                 return
-            # 未找到窗口：进程可能已死（状态未同步）。gui 任务由调度器管理，
-            # 可安全重启（--resume 续跑原会话）；adopted 是外部进程则只提示。
+            # 进程树已死/句柄过期：继续走下文的拉起逻辑（gui 任务可重启续跑）。
+            self.statusBar().showMessage(
+                "会话标记为运行中但未找到窗口，尝试重新拉起。", 4000)
+        # 定位会话目录（尽力而为）：有则 resume 续跑，无则让 v2 新建。
+        log_dir = snap.get("log_dir")
+        sdir: Path | None = None
+        if log_dir:
+            sdir = Path(log_dir)
             if snap.get("managed_by") == "gui":
-                self.runner.start_task(task_id)
-                self.statusBar().showMessage(
-                    f"「{snap['name']}」窗口不存在，已重新排队启动（续跑原会话）。", 6000)
-                QTimer.singleShot(200, self._refresh)
-            else:
-                self.statusBar().showMessage(
-                    "会话正在运行，但未找到对应 v2 窗口（可能已隐藏）。", 6000)
-            return
+                # gui 任务 log_dir 是日志根目录，state.json 在最新子会话里
+                latest = self.runner._latest_gui_session(sdir)
+                if latest is not None:
+                    sdir = latest
+            elif sdir.parent.name != "logs" and str(snap.get("task_id", "")).startswith("legacy-"):
+                # legacy adopted：log_dir 可能被历史版本污染成 runner_logs/<id> 空壳，
+                # 统一回退到 logs/<会话目录> 真实断点（task_id 前缀后即会话名）。
+                sess = str(snap["task_id"])[len("legacy-"):]
+                real = Path(__file__).resolve().parent / "logs" / sess
+                if (real / "state.json").exists():
+                    sdir = real
+        # 只校验「候选目录是否是 v2 可恢复会话」；不是也直接拉起（v2 自会处理）。
+        if sdir is not None and not (sdir / "state.json").exists():
+            # 目录存在但无断点：gui 任务让 v2 新建；legacy 有真实断点则换它。
+            if snap.get("managed_by") == "adopted" and str(snap.get("task_id", "")).startswith("legacy-"):
+                sess = str(snap["task_id"])[len("legacy-"):]
+                real = Path(__file__).resolve().parent / "logs" / sess
+                if (real / "state.json").exists():
+                    sdir = real
+                else:
+                    sdir = None  # 无断点也照拉，v2 gui.py 会自行处理
         self._open_v2_gui(task_id, sdir, task_name=snap["name"])
 
-    def _open_v2_gui(self, task_id: str, sdir: Path, task_name: str | None = None) -> None:
+    def _open_v2_gui(self, task_id: str, sdir: Path | None, task_name: str | None = None) -> None:
         """以 pythonw.exe 拉起 v2 原生界面：gui.py --resume <会话目录>。
 
         拉起后通过 runner.adopt_running 把该 GUI 进程纳管为 adopted 任务
         （GUI 进程独立于 TaskRunner 的 Popen，需转 adopted 才能在管理器
         中正确显示运行状态、并支持「停止选中」按钮终止）。
         task_name：非 None 时作为 --window-title，保证窗口标题=任务名。
+        sdir 可为 None：无候选会话时不给 --resume，由 v2 新建会话。
         """
         pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
         if not pyw.exists():
             QMessageBox.critical(self, "启动失败", f"未找到 pythonw.exe：{pyw}")
             return
-        cmd = [str(pyw), str(ROOT / "gui.py"), "--resume", str(sdir)]
+        cmd = [str(pyw), str(ROOT / "gui.py")]
+        if sdir is not None:
+            cmd += ["--resume", str(sdir)]
         if task_name:
             cmd += ["--window-title", task_name]
         try:
@@ -551,7 +545,7 @@ class ManagerWindow(QMainWindow):
                 f"v2 界面已打开，但纳管失败：{e}", 6000)
         else:
             self.statusBar().showMessage(
-                f"已打开 v2 界面（会话 {sdir.name}），进程 PID={proc.pid}", 6000)
+                f"已打开 v2 界面（会话 {sdir.name if sdir else '新会话'}），进程 PID={proc.pid}", 6000)
         self._refresh()
 
     def _on_add(self) -> None:
@@ -669,6 +663,16 @@ class ManagerWindow(QMainWindow):
         more = f" 等{len(running)}个窗口运行中" if len(running) > 3 else ""
         self.lbl_hint.setText(
             f"运行通报：{'　'.join(parts)}{more}")
+
+    def _on_column_resized(self, _col: int, _old_w: int, _new_w: int) -> None:
+        """列宽调整后持久化（QSettings），重启管理器仍保留。"""
+        try:
+            hdr = self.table.horizontalHeader()
+            for c in range(hdr.count()):
+                self._settings.setValue(f"col{c}", self.table.columnWidth(c))
+            self._settings.sync()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         """点击任务行时，通报该任务的轮次与 Token 信息。"""

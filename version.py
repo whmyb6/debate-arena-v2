@@ -130,7 +130,9 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 # v1.2 外部控制通道：control.json 轮询（manager 代为拉起/停止博弈进程，进程父链在桌面侧，解决 AI 沙箱内拉起即随会话回收）；adopted legacy 任务改 --resume-session 续跑原会话  # 2026-12-03 bump
 # v1.2.1 修复 legacy adopted 任务 log_dir 被污染成 runner_logs/<id> 空壳：
 #   launch_independent 强制复位 logs/<会话目录> + _load_tasks 拒绝污染值 + manager 双击空壳回退  # 2026-12-03 bump
-MANAGER_VERSION = "1.2.1"
+# v1.2.2 双击任务直接显示子任务窗口（不再校验目录/断点存在性，无断点则由 v2 新建）；
+#   表格列宽可拖拽调整 + QSettings 持久化（重启保留）  # 2026-12-03 bump
+MANAGER_VERSION = "1.2.2"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )

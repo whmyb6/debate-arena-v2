@@ -428,7 +428,9 @@ class TaskRunner:
             return True
 
     @staticmethod
-    def _read_mode_from_log(log_dir: Path) -> str | None:
+    def _read_mode_from_log(log_dir: Path | None) -> str | None:
+        if log_dir is None:
+            return None
         try:
             st = log_dir / "state.json"
             if st.exists():
@@ -551,20 +553,23 @@ class TaskRunner:
         self._logger.info("纳管现有 v2 主会话：%s (PID=%s, %s)", sess_name, pid, log_dir)
         return st.public_dict()
 
-    def adopt_running(self, task_id: str, pid: int, log_dir: str | Path) -> dict | None:
+    def adopt_running(self, task_id: str, pid: int, log_dir: str | Path | None) -> dict | None:
         """把「由管理器双击拉起的 v2 GUI 进程」转为 adopted 任务（接管状态显示）。
 
         使用场景：管理器双击任务行 -> 拉起 gui.py --resume <会话目录> 原生界面 ->
         该 GUI 进程独立于 TaskRunner 运行（不被 Popen 托管），需要转成 adopted
         才能被管理器正确展示运行状态、并由「停止」按钮终止。
         调用方已确认 PID 对应的进程真实存在（由 GUI 拉起方负责验证）。
+        log_dir 可为 None：无候选会话时（v2 新建会话）也允许纳管。
         """
-        sdir = Path(log_dir)
-        task_id_key = task_id if task_id.startswith("legacy-") else f"legacy-{sdir.name}"
+        sdir = Path(log_dir) if log_dir else None
+        task_id_key = task_id if (task_id.startswith("legacy-") or sdir is None) \
+            else f"legacy-{sdir.name}"
+        sess_label = sdir.name if sdir else "新会话"
         spec = TaskSpec(
             task_id=task_id_key,
-            name=f"现有 v2 会话（GUI · {sdir.name}）",
-            topic=self._read_topic_from_log(sdir) or sdir.name,
+            name=f"现有 v2 会话（GUI · {sess_label}）",
+            topic=self._read_topic_from_log(sdir) or (sess_label if sdir else task_id),
             mode=self._read_mode_from_log(sdir) or "brainstorm",
             max_turns=0,
             managed_by="adopted",
@@ -639,8 +644,10 @@ class TaskRunner:
         return None, None
 
     @staticmethod
-    def _read_topic_from_log(log_dir: Path) -> str | None:
+    def _read_topic_from_log(log_dir: Path | None) -> str | None:
         """从会话 state.json / 会话摘要读取主题。"""
+        if log_dir is None:
+            return None
         try:
             st = log_dir / "state.json"
             if st.exists():
