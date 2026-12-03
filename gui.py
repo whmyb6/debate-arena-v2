@@ -1454,17 +1454,15 @@ class MainWindow(QMainWindow):
                 sdir = self.orchestrator.session_dir
                 if sdir is not None:
                     payload = {"valid": True, **snap}
-                    tmp = sdir / "live_stats.json.tmp"
                     dst = sdir / "live_stats.json"
-                    tmp.write_text(
+                    # 直接覆盖写（不 tmp+rename）：unlink+rename 原子流程会触发
+                    # 文件安全层删除拦截（SAFE_DELETE），导致 GUI 主循环挂起假死
+                    # ——具身智能每次启动 2-4 分钟即 rc=1 被重启循环的根因。
+                    # 覆盖写无删除语义，2s 频次下瞬时崩溃数据损失可忽略。
+                    dst.write_text(
                         json.dumps(payload, ensure_ascii=False, indent=1),
                         encoding="utf-8",
                     )
-                    try:
-                        dst.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    tmp.replace(dst)
             except Exception:  # noqa: BLE001  写盘失败不影响界面
                 pass
 

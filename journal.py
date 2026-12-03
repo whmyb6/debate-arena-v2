@@ -206,7 +206,7 @@ class Journal:
                 if n == EVENTS_KEEP_ARCHIVES and src.exists():
                     try:
                         src.unlink()
-                    except OSError:
+                    except Exception:  # noqa: BLE001  安全层拦截/占用等一律跳过
                         pass
                     continue
                 dst = self.session_dir / (f"events.{n + 1}.jsonl" if n else "events.1.jsonl")
@@ -597,7 +597,7 @@ class Journal:
             for pf in files[len(chunks):]:
                 try:
                     pf.unlink()
-                except OSError:
+                except Exception:  # noqa: BLE001  安全层拦截/占用等一律跳过
                     pass
         except OSError:
             # 分卷失败不阻断主流程（state.json 仍含最近轮）
