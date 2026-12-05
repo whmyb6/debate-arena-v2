@@ -53,5 +53,7 @@
   "memory_enabled": true,
   "memory_budget_chars": 6000,
   "b_fallback_enabled": true,
-  "c_anchor_enabled": true
+  "c_anchor_enabled": true,
+  "requirements_spec": "",
+  "devteam_accept_interval": 3
 }

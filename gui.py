@@ -1056,7 +1056,6 @@ class MainWindow(QMainWindow):
                 self.btn_start.setText("暂停")
                 self.status.showMessage("已继续")
                 return
-        self._on_start()
         cfg = self.collect_config()
         err = self._validate(cfg)
         if err:
@@ -1839,7 +1838,8 @@ def run_app(argv: list[str] | None = None) -> int:
     if resume_dir:
         QTimer.singleShot(500, lambda: win._load_resume(prompt_dir=resume_dir))
     elif auto_start:
-        QTimer.singleShot(800, win._on_start)
+        # v2.12 起「开始/暂停/继续」合并为单开关 _on_start_toggle（自动启动分支）
+        QTimer.singleShot(800, win._on_start_toggle)
     return app.exec()
 
 

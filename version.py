@@ -128,7 +128,11 @@ APP_NAME = "大模型对话博弈系统 v2"
 #   对抗辩论/头脑风暴/多人开发团队），设置窗口标签（接口密钥/模型名/最大令牌数）、
 #   统计卡片（A/B/C 令牌数/合计令牌数）、窗口标题品牌（Tri-LLM Arena → 三人博弈）、
 #   CLI 日志级别显示（[警告]/[错误]）、工具/文档品牌名全部改为中文  # 2026-12-05 bump
-VERSION = "2.13.0"
+# v2.13.1 修复子任务自动启动崩溃：v2.12 起「开始/暂停/继续」合并为单开关后，
+#   gui.run_app 的 --auto-start 分支仍调用已删除的 _on_start（AttributeError 秒崩），
+#   _on_start_toggle 内也残留 self._on_start() 死亡调用——子任务窗口被管理器拉起即崩，
+#   跨重启恢复的永久守护因子进程秒退而循环重启。修复为统一走 _on_start_toggle  # 2026-12-05 bump
+VERSION = "2.13.1"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
