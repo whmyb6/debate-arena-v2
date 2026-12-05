@@ -70,28 +70,33 @@ class OrchestratorThreadsMixin:
     # C 评估异步线程（P2-15：B/C 并行）
     # ------------------------------------------------------------------
 
-    def _judge_if_due(self, turn_index: int) -> None:
+    def _judge_if_due(self, turn_index: int, force: bool = False) -> None:
         """按 judge_interval 调用评估方 C（失败不阻断）。
+
+        force=True：忽略 judge_interval 强制评估（dev-team 模式每轮评估，
+        保证 F 架构师的指导监督不中断）。
 
         P2-15：C 评估改为异步线程执行（与下一轮 A 的模型调用并行），
         每轮开头（_run_loop）会收敛上一轮线程，线程数恒 ≤1。
         """
         ji = int(self.config.judge_interval or 0)
-        if ji <= 0 or turn_index % ji != 0:
+        if not force and (ji <= 0 or turn_index % ji != 0):
             # 本轮不评估：清掉"上一轮线程"引用，避免 _run_loop 误 join
             self._judicator_thread = None
             return
 
         self._emit("calling", {"speaker": "C", "turn": turn_index,
                                "model": self.config.speaker_c.model})
-        label = "引导者" if self.is_brainstorm else "评估方 C"
-        self._emit("log", {
-            "message": (
-                f"第 {turn_index} 轮结束，请{label}做阶段性引导/监察…"
-                if self.is_brainstorm
-                else f"第 {turn_index} 轮结束，调用评估方 C 监察…"
-            )
-        })
+        if self.is_brainstorm:
+            label = "引导者"
+            msg = f"第 {turn_index} 轮结束，请{label}做阶段性引导/监察…"
+        elif self.is_devteam:
+            label = "架构评测师F"
+            msg = f"第 {turn_index} 轮完成，请{label}对需求与实现做架构/性能/安全评估并指导…"
+        else:
+            label = "评估方 C"
+            msg = f"第 {turn_index} 轮结束，调用评估方 C 监察…"
+        self._emit("log", {"message": msg})
 
         def on_record(record: JudgeRecord, messages, result) -> None:
             self._record_judge(record, messages, result, turn_index)

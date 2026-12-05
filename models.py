@@ -44,14 +44,20 @@ def mask_secret(value: str | None) -> str:
 # --------------------------------------------------------------------------
 
 class DebateMode(str, Enum):
-    """运行模式：对抗辩论 or 头脑风暴。"""
+    """运行模式：对抗辩论 / 头脑风暴 / 多人开发团队。"""
 
     DEBATE = "debate"        # 对抗辩论：A 提问 / B 回答 / C 评估裁判
     BRAINSTORM = "brainstorm"  # 头脑风暴：A 发散 / B 挑战 / C 引导出题+纠偏+总结
+    DEVTEAM = "devteam"      # 多人开发团队：A(业务需求方D) 提需求 / B(开发工程师E)
+                             #  写代码 / C(架构评测师F) 架构·性能·安全评估+指导，三人迭代永不停
 
     @property
     def label(self) -> str:
-        return {DebateMode.DEBATE: "对抗辩论", DebateMode.BRAINSTORM: "头脑风暴"}[self]
+        return {
+            DebateMode.DEBATE: "对抗辩论",
+            DebateMode.BRAINSTORM: "头脑风暴",
+            DebateMode.DEVTEAM: "多人开发团队",
+        }[self]
 
 
 class Speaker(str, Enum):
@@ -93,7 +99,20 @@ class SpeakerRole:
         "B": ("挑战方", "从可行性、风险、漏洞等角度挑战并补强想法"),
         "C": ("引导者", "出题、纠偏、总结阶段成果、引导下一步"),
     }
-    _SCHEMA = {DebateMode.DEBATE: _DEBATE, DebateMode.BRAINSTORM: _BRAINSTORM}
+    # 多人开发团队（devteam）：A→业务需求方D / B→开发工程师E / C→架构评测师F。
+    # 三人按 D→E→F 循环迭代、永不停止：D 持续提出/精化业务需求与验收标准；
+    # E 负责实现（含代码）；F 从架构、性能、安全、测试验证多维度评估并
+    # 指导 D 提新需求、指导 E 修改代码——评估结论作为下一轮监督闭环注入。
+    _DEVTEAM = {
+        "A": ("业务需求方D", "提出新的业务应用需求、细化需求文档、明确验收标准"),
+        "B": ("开发工程师E", "把需求落地为代码实现，遵循架构，保证功能正确可测试"),
+        "C": ("架构评测师F", "从架构/性能/安全/功能测试验证多个维度评估实现并指导改进"),
+    }
+    _SCHEMA = {
+        DebateMode.DEBATE: _DEBATE,
+        DebateMode.BRAINSTORM: _BRAINSTORM,
+        DebateMode.DEVTEAM: _DEVTEAM,
+    }
 
     @staticmethod
     def label(speaker: "Speaker", mode: DebateMode = DebateMode.DEBATE) -> str:
@@ -196,6 +215,23 @@ class SpeakerConfig:
             return f"{raw}/chat/completions"
         return f"{raw}/v1/chat/completions"
 
+    @property
+    def models_url(self) -> str:
+        """规范化出模型目录地址（GET {base_url}/models）。
+
+        与 chat_url 规则对齐：显式 /chat/completions → 同级 models；
+        /v1 结尾 → /v1/models；
+        其他 → 补 /v1/models。供「刷新模型」下拉列表使用。
+        """
+        raw = (self.base_url or "").strip().rstrip("/")
+        if not raw:
+            return ""
+        if raw.endswith("/chat/completions"):
+            return raw.rsplit("/chat/completions", 1)[0] + "/models"
+        if raw.endswith("/v1"):
+            return f"{raw}/models"
+        return f"{raw}/v1/models"
+
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         data = asdict(self)
         data["api_key"] = mask_secret(self.api_key) if mask else self.api_key
@@ -263,6 +299,22 @@ class SessionConfig:
     #: 空字符串表示使用默认 logs/。
     log_root: str = ""
 
+    # -- dev-team 模式专属 ---------------------------------------------------
+    #: 多人开发团队：需求规格书的演进基线（把"业务需求"与"工程实现"解耦，
+    #: 让 D 迭代需求时以规格书为锚点，防止口头需求漂移）。
+    requirements_spec: str = ""
+    #: dev-team 每轮验收门槛（F 判定通过后才能进入"下一迭代新需求"，
+    #: 否则 E 继续修到通过；0 = 不设门槛，永续迭代新需求）。
+    devteam_accept_interval: int = 3
+
+    @property
+    def is_devteam(self) -> bool:
+        return self.mode is DebateMode.DEVTEAM
+
+    @property
+    def is_brainstorm(self) -> bool:
+        return self.mode is DebateMode.BRAINSTORM
+
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         return {
             "topic": self.topic,
@@ -284,6 +336,8 @@ class SessionConfig:
             "memory_budget_chars": self.memory_budget_chars,
             "b_fallback_enabled": self.b_fallback_enabled,
             "c_anchor_enabled": self.c_anchor_enabled,
+            "requirements_spec": self.requirements_spec,
+            "devteam_accept_interval": self.devteam_accept_interval,
         }
 
     @classmethod
@@ -325,6 +379,10 @@ class SessionConfig:
         )
         cfg.b_fallback_enabled = bool(data.get("b_fallback_enabled", True))
         cfg.c_anchor_enabled = bool(data.get("c_anchor_enabled", True))
+        cfg.requirements_spec = str(data.get("requirements_spec", "") or "")
+        cfg.devteam_accept_interval = int(
+            data.get("devteam_accept_interval", cfg.devteam_accept_interval)
+        )
         return cfg
 
     def get_speaker(self, speaker: Speaker) -> SpeakerConfig:

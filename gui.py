@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QTextCursor, QTextDocument
+from PySide6.QtGui import QFont, QIcon, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -60,6 +60,25 @@ from models import (
     StopMode,
 )
 from version import VERSION, full_title
+
+
+def _asset_path(*parts: str) -> Path | None:
+    """定位打包内嵌/源码 assets 资源（返回存在的路径或 None）。
+
+    优先 PyInstaller 解压目录 sys._MEIPASS（--add-data 打包的资产落在此处），
+    回退到源码目录 assets/。找不到返回 None 而非抛异常，
+    调用方据此跳过图标设置（exe 自身已嵌入 exe 图标做兜底）。
+    """
+    for base in (
+        getattr(sys, "_MEIPASS", None),
+        Path(__file__).resolve().parent,
+    ):
+        if not base:
+            continue
+        cand = Path(base) / "assets" / Path(*parts)
+        if cand.exists():
+            return cand
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -178,6 +197,11 @@ QTextBrowser { background: #241d12; color: #f0e8d5;
 class SpeakerPanel(QGroupBox):
     """单个说话人的模型配置表单。"""
 
+    #: 连接测试完成信号（主线程更新 UI；后台线程发送）
+    test_done = Signal(bool, str)
+    #: 模型目录拉取完成信号（(ok, model_ids, error)；后台线程发送）
+    models_loaded = Signal(bool, list, str)
+
     def __init__(self, speaker: Speaker, parent: QWidget | None = None) -> None:
         super().__init__(f"{speaker.label} {speaker.value}", parent)
         self.speaker = speaker
@@ -196,9 +220,25 @@ class SpeakerPanel(QGroupBox):
         self.api_key.setPlaceholderText("sk-...（仅本机加密保存，日志中自动脱敏）")
         form.addRow("API Key", self.api_key)
 
-        self.model = QLineEdit()
-        self.model.setPlaceholderText("gpt-4o-mini / dsv4.1-flash-vip ...")
+        self.model = QComboBox()
+        self.model.setEditable(True)  # 支持下拉选择 + 手工输入
+        self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)  # 手工输入不入列表
+        self.model.setPlaceholderText("点击「刷新模型」拉取，或直接输入模型名")
+        self.model.setMinimumContentsLength(24)
         form.addRow("模型名", self.model)
+
+        refresh_row = QHBoxLayout()
+        self.btn_refresh_models = QPushButton("刷新模型")
+        self.btn_refresh_models.setToolTip(
+            "GET {接口地址}/models，拉取该接口下全部可用模型名填入下拉列表")
+        refresh_row.addWidget(self.btn_refresh_models)
+        self.lbl_refresh_models = QLabel("")
+        self.lbl_refresh_models.setWordWrap(True)
+        self.lbl_refresh_models.setStyleSheet("color:#8b95a3; font-size:11px;")
+        refresh_row.addWidget(self.lbl_refresh_models, 1)
+        wrap_refresh = QWidget()
+        wrap_refresh.setLayout(refresh_row)
+        form.addRow("", wrap_refresh)
 
         row = QHBoxLayout()
         self.temperature = QDoubleSpinBox()
@@ -241,12 +281,20 @@ class SpeakerPanel(QGroupBox):
         self.test_result.setWordWrap(True)
         form.addRow("", self.test_result)
 
+        # 连接测试：后台线程执行，结束后经 Qt 信号回主线程更新 UI
+        self.btn_test.clicked.connect(self._on_test_connection)
+        self.test_done.connect(self.set_test_result)
+
+        # 刷新模型：后台线程拉取模型目录，结束后经信号回主线程更新下拉列表
+        self.btn_refresh_models.clicked.connect(self._on_refresh_models)
+        self.models_loaded.connect(self._apply_models)
+
     # -- 读写 --------------------------------------------------------------
 
     def load(self, cfg: SpeakerConfig) -> None:
         self.base_url.setText(cfg.base_url)
         self.api_key.setText(cfg.api_key)
-        self.model.setText(cfg.model)
+        self._set_model_edit(cfg.model)
         self.temperature.setValue(float(cfg.temperature))
         self.max_tokens.setValue(int(cfg.max_tokens))
         self.timeout.setValue(float(cfg.timeout))
@@ -256,13 +304,23 @@ class SpeakerPanel(QGroupBox):
             "max_context_chars": cfg.max_context_chars,
         }
 
+    def _set_model_edit(self, model: str) -> None:
+        """把模型名写入可编辑下拉框（不清空已拉取的列表）。"""
+        text = (model or "").strip()
+        # 已存在于下拉列表则选中该项；否则作为手工输入显示
+        idx = self.model.findText(text) if text else -1
+        if idx >= 0:
+            self.model.setCurrentIndex(idx)
+        else:
+            self.model.setEditText(text)
+
     def dump(self) -> SpeakerConfig:
         return SpeakerConfig(
             name=self.speaker.value,
             label=self.speaker.label,
             base_url=self.base_url.text().strip(),
             api_key=self.api_key.text().strip(),
-            model=self.model.text().strip(),
+            model=self.model.currentText().strip(),
             system_prompt=self.system_prompt.toPlainText().strip(),
             temperature=self.temperature.value(),
             max_tokens=self.max_tokens.value(),
@@ -278,6 +336,120 @@ class SpeakerPanel(QGroupBox):
         color = "#1a7f37" if ok else "#d64545"
         self.test_result.setStyleSheet(f"color: {color};")
         self.test_result.setText(text)
+
+    def _on_test_connection(self) -> None:
+        """连接测试：用当前面板配置发一条最小请求验证连通性。
+
+        异步执行（连接可能耗时 10-30s），期间按钮禁用防重复点击，
+        完成后经 test_done 信号切回主线程更新标签。
+        """
+        cfg = self.dump()
+        if not cfg.base_url or not cfg.model:
+            self.set_test_result(False, "请先填写接口地址与模型名。")
+            return
+        self.btn_test.setEnabled(False)
+        self.set_test_result(True, "测试中…（最长等待 %ds）" % int(cfg.timeout or 20))
+        from llm_client import LlmClient  # 局部导入避免循环依赖
+
+        timeout = min(max(float(cfg.timeout or 20), 5), 120)
+
+        def _run() -> tuple[bool, str]:
+            try:
+                client = LlmClient(cfg)
+                result = client.test_connection(timeout=timeout)
+                if result.ok:
+                    ms = result.latency_ms or 0
+                    used = ""
+                    if result.usage:
+                        used = f"｜tokens in={result.usage.get('prompt_tokens', 0)} " \
+                               f"out={result.usage.get('completion_tokens', 0)}"
+                    return True, f"✓ 连接成功（{ms} ms）{used}"
+                detail = (result.error or "").strip() or "未知错误"
+                return False, f"✗ 连接失败：{detail}"
+            except Exception as e:  # noqa: BLE001
+                return False, f"✗ 异常：{e}"
+
+        from PySide6.QtCore import QThread
+
+        class _TestThread(QThread):  # noqa: N801
+            def run(self) -> None:  # noqa: D102
+                ok, text = _run()
+                self.parent_panel.test_done.emit(ok, text)
+
+        self._test_thread = _TestThread(self)  # 持有引用防 GC
+        self._test_thread.parent_panel = self  # type: ignore[attr-defined]
+
+        def _finished() -> None:
+            self.btn_test.setEnabled(True)
+
+        self._test_thread.finished.connect(_finished)
+        self._test_thread.start()
+
+    def _on_refresh_models(self) -> None:
+        """刷新模型：GET {接口地址}/models 拉取全部模型名填入下拉列表。
+
+        异步执行（网络请求可能耗时），期间按钮禁用防重复点击，
+        完成后经 models_loaded 信号切回主线程更新下拉框，不清空手工输入。
+        """
+        cfg = self.dump()
+        if not cfg.base_url:
+            self.lbl_refresh_models.setStyleSheet("color:#d64545; font-size:11px;")
+            self.lbl_refresh_models.setText("请先填写接口地址。")
+            return
+        self.btn_refresh_models.setEnabled(False)
+        self.lbl_refresh_models.setStyleSheet("color:#8b95a3; font-size:11px;")
+        self.lbl_refresh_models.setText("拉取中…")
+        from llm_client import LlmClient  # 局部导入避免循环依赖
+
+        timeout = 15.0
+
+        def _run() -> tuple[bool, list[str], str]:
+            try:
+                client = LlmClient(cfg)
+                ok, ids, err = client.list_models(timeout=timeout)
+                return ok, ids, err
+            except Exception as e:  # noqa: BLE001
+                return False, [], f"异常：{e}"
+
+        from PySide6.QtCore import QThread
+
+        class _RefreshThread(QThread):  # noqa: N801
+            def run(self) -> None:  # noqa: D102
+                ok, ids, err = _run()
+                self.parent_panel.models_loaded.emit(ok, ids, err)
+
+        self._refresh_thread = _RefreshThread(self)  # 持有引用防 GC
+        self._refresh_thread.parent_panel = self  # type: ignore[attr-defined]
+
+        def _finished() -> None:
+            self.btn_refresh_models.setEnabled(True)
+
+        self._refresh_thread.finished.connect(_finished)
+        self._refresh_thread.start()
+
+    def _apply_models(self, ok: bool, model_ids: list[str], error: str) -> None:
+        """把拉取结果应用到下拉列表（主线程）。
+
+        - 成功：填入全部模型 id；当前选中/手工输入值保持不动。
+        - 失败：下拉列表不动，标签显示错误原因。
+        """
+        if not ok:
+            self.lbl_refresh_models.setStyleSheet("color:#d64545; font-size:11px;")
+            self.lbl_refresh_models.setText(f"拉取失败：{error}")
+            return
+        current = self.model.currentText().strip()
+        self.model.blockSignals(True)
+        self.model.clear()
+        self.model.addItems(model_ids)
+        # 若当前值已在列表中，回选；否则保持手工输入内容
+        idx = self.model.findText(current) if current else -1
+        if idx >= 0:
+            self.model.setCurrentIndex(idx)
+        else:
+            self.model.setEditText(current)
+        self.model.blockSignals(False)
+        self.lbl_refresh_models.setStyleSheet("color:#1a7f37; font-size:11px;")
+        self.lbl_refresh_models.setText(f"✓ 已获取 {len(model_ids)} 个模型")
 
 
 # --------------------------------------------------------------------------
@@ -308,9 +480,9 @@ class SettingsDialog(QDialog):
         self.panel_a = SpeakerPanel(Speaker.A)
         self.panel_b = SpeakerPanel(Speaker.B)
         self.panel_c = SpeakerPanel(Speaker.C)
-        tabs.addTab(self.panel_a, "模型 A（发散方/提问方）")
-        tabs.addTab(self.panel_b, "模型 B（挑战方/回答方）")
-        tabs.addTab(self.panel_c, "模型 C（引导者/评估方）")
+        tabs.addTab(self.panel_a, "模型 A")
+        tabs.addTab(self.panel_b, "模型 B")
+        tabs.addTab(self.panel_c, "模型 C（评估/引导/评测）")
         outer.addWidget(tabs, 1)
 
         # ---- 辩题与运行设置 ----
@@ -326,6 +498,7 @@ class SettingsDialog(QDialog):
         self.mode_select = QComboBox()
         self.mode_select.addItem(DebateMode.DEBATE.label, DebateMode.DEBATE.value)
         self.mode_select.addItem(DebateMode.BRAINSTORM.label, DebateMode.BRAINSTORM.value)
+        self.mode_select.addItem(DebateMode.DEVTEAM.label, DebateMode.DEVTEAM.value)
         self.mode_select.currentIndexChanged.connect(self._on_mode_changed)
         gf.addRow("运行模式", self.mode_select)
 
@@ -418,6 +591,11 @@ class SettingsDialog(QDialog):
         self.panel_a.load(cfg.speaker_a)
         self.panel_b.load(cfg.speaker_b)
         self.panel_c.load(cfg.speaker_c)
+        # 按模式同步角色面板标题
+        mode = cfg.mode
+        self.panel_a.set_role_title(SpeakerRole.label(Speaker.A, mode))
+        self.panel_b.set_role_title(SpeakerRole.label(Speaker.B, mode))
+        self.panel_c.set_role_title(SpeakerRole.label(Speaker.C, mode))
         self.topic.setPlainText(cfg.topic)
         idx = self.mode_select.findData(cfg.mode.value)
         self.mode_select.setCurrentIndex(max(0, idx))
@@ -607,8 +785,8 @@ class MainWindow(QMainWindow):
         self.transcript.setStyleSheet(TRANSCRIPT_CSS)
         lv.addWidget(self.transcript, 3)
 
-        # C 监察/引导面板（v2 新增；v2.4.0 深色暖色背景 + Markdown）
-        judge_box = QGroupBox("C 角色输出（引导者：出题/纠偏/总结 ｜ 评估方：离题判定/逻辑分析/提醒）")
+        # C 监察/引导/评测面板（v2 新增；v2.4.0 深色暖色背景 + Markdown）
+        judge_box = QGroupBox("C 角色输出（评估方：离题/逻辑/推理链 ｜ 引导者：出题/纠偏/总结 ｜ 架构评测师F：架构/性能/安全/测试验证）")
         judge_box.setStyleSheet(
             "QGroupBox { background:#241d12; border:1px solid #5a4a2c; }"
             "QGroupBox::title { color:#e0a84c; }"
@@ -693,13 +871,12 @@ class MainWindow(QMainWindow):
 
         # ==== 底部控制 ====
         ctrl = QHBoxLayout()
+        # 开始/暂停合二为一：空闲=「开始对话」，运行=「暂停」，暂停=「继续」
         self.btn_start = QPushButton("开始对话")
         self.btn_start.setObjectName("primary")
-        self.btn_pause = QPushButton("暂停")
         self.btn_stop = QPushButton("停止对话")
         self.btn_stop.setObjectName("danger")
         ctrl.addWidget(self.btn_start)
-        ctrl.addWidget(self.btn_pause)
         ctrl.addWidget(self.btn_stop)
         ctrl.addStretch(1)
         self.lbl_logdir = QLabel("")
@@ -713,9 +890,8 @@ class MainWindow(QMainWindow):
         self.status.showMessage("就绪")
 
         # ==== 信号连接（v2.4.0：模型设置走设置窗口） ====
-        self.btn_start.clicked.connect(self._on_start)
+        self.btn_start.clicked.connect(self._on_start_toggle)
         self.btn_stop.clicked.connect(self._on_stop)
-        self.btn_pause.clicked.connect(self._on_pause)
         self.btn_settings.clicked.connect(self._on_open_settings)
         self.btn_open_logs.clicked.connect(self._on_open_logs)
         self.btn_export.clicked.connect(self._on_export)
@@ -739,11 +915,55 @@ class MainWindow(QMainWindow):
         self.lbl_model_side.setText(
             f"A: {model_a}\nB: {model_b}\nC: {model_c}"
         )
+        if mode is DebateMode.DEVTEAM:
+            topic_label = "开发主题"
+        elif mode is DebateMode.BRAINSTORM:
+            topic_label = "主题"
+        else:
+            topic_label = "辩题"
         self.lbl_topic_show.setText(
-            f"主题：{topic_text or '（未设置）'}"
-            if mode is DebateMode.BRAINSTORM
-            else f"辩题：{topic_text or '（未设置）'}"
+            f"{topic_label}：{topic_text or '（未设置）'}"
         )
+
+    @staticmethod
+    def _topic_label_text(cfg: SessionConfig) -> str:
+        """按模式给出「标签：主题」文本（主窗口/提示行共用）。"""
+        if cfg.mode is DebateMode.DEVTEAM:
+            return f"开发主题：{cfg.topic}"
+        if cfg.mode is DebateMode.BRAINSTORM:
+            return f"主题：{cfg.topic}"
+        return f"辩题：{cfg.topic}"
+
+    def _c_ui_terms(self, mode: DebateMode | None = None) -> dict[str, str]:
+        """C 角色区的界面术语（按运行模式）。
+
+        返回 {act, evidence, output, action}：
+          - act：C 正在做的动作（评估中/引导中/评测中）
+          - evidence：证据块标题（漂移证据/纠偏证据/工程评估）
+          - output：产出评估标题（推理链/产出评估/架构·性能·安全评估）
+          - action：对 A/B 的行动提醒词（提醒双方/引导双方/指导 D 与 E）
+        """
+        mode = mode if mode is not None else self._current_mode
+        if mode is DebateMode.DEVTEAM:
+            return {
+                "act": "评测",
+                "evidence": "工程评估",
+                "output": "架构·性能·安全评估",
+                "action": "指导 D 与 E",
+            }
+        if mode is DebateMode.BRAINSTORM:
+            return {
+                "act": "引导",
+                "evidence": "纠偏证据",
+                "output": "产出评估",
+                "action": "引导双方",
+            }
+        return {
+            "act": "监察",
+            "evidence": "漂移证据",
+            "output": "推理链",
+            "action": "提醒双方",
+        }
 
     # -- 配置读写（v2.4.0：模型设置存于 self.config，编辑走设置窗口） ------
 
@@ -766,11 +986,11 @@ class MainWindow(QMainWindow):
         - mode：覆盖模式（debate/brainstorm）
         - log_root：会话日志根目录（每个子任务独立，避免并发写互相干扰）
         """
+        from models import DebateMode  # noqa: F401  顶部引入，mode 可选时也能用
         cfg = self.collect_config()
         if topic:
             cfg.topic = topic
         if mode:
-            from models import DebateMode
             try:
                 cfg.mode = DebateMode(mode)
             except ValueError:
@@ -780,9 +1000,7 @@ class MainWindow(QMainWindow):
         self.config = cfg
         self._current_mode = cfg.mode
         self._refresh_mode_ui(cfg.mode)
-        self.lbl_topic_show.setText(
-            f"主题：{cfg.topic}" if cfg.mode is DebateMode.BRAINSTORM else f"辩题：{cfg.topic}"
-        )
+        self.lbl_topic_show.setText(self._topic_label_text(cfg))
         self.lbl_topic_side.setText(cfg.topic or "（未设置）")
         self.status.showMessage(f"已加载子任务配置：{cfg.topic}")
 
@@ -806,22 +1024,39 @@ class MainWindow(QMainWindow):
     # -- 控制逻辑 ----------------------------------------------------------
 
     def _validate(self, cfg: SessionConfig) -> str:
-        for sp, name in ((cfg.speaker_a, "提问方 A"), (cfg.speaker_b, "回答方 B")):
+        mode = cfg.mode
+        for sp, spk in ((cfg.speaker_a, Speaker.A), (cfg.speaker_b, Speaker.B)):
             if not sp.base_url.strip():
-                return f"{name} 未填写接口地址"
+                return f"{SpeakerRole.label(spk, mode)} 未填写接口地址"
             if not sp.model.strip():
-                return f"{name} 未填写模型名"
+                return f"{SpeakerRole.label(spk, mode)} 未填写模型名"
         # C 可选：填写了才参与（未填写时自动跳过评估，不阻塞对弈）
         if cfg.speaker_c.base_url.strip() and not cfg.speaker_c.model.strip():
-            return "评估方 C 已填接口地址，但未填写模型名"
+            return f"{SpeakerRole.label(Speaker.C, mode)} 已填接口地址，但未填写模型名"
         if not cfg.topic.strip():
-            return "请先填写辩题"
+            return "请先填写辩题/主题/开发主题"
         return ""
 
-    def _on_start(self) -> None:
-        if self.orchestrator is not None and self.orchestrator.is_running:
-            QMessageBox.information(self, "提示", "对话正在进行中。")
-            return
+    def _on_start_toggle(self) -> None:
+        """开始/暂停/继续 单按钮开关。
+
+        - 空闲（IDLE/STOPPED/ERROR）：启动新对话（原 _on_start）；
+        - 运行中（RUNNING）：暂停对话（原 _on_pause 的暂停分支）；
+        - 已暂停（PAUSED）：继续对话（原 _on_pause 的继续分支）。
+        """
+        if self.orchestrator is not None:
+            state = self.orchestrator.state
+            if state is RunState.RUNNING:
+                self.orchestrator.pause()
+                self.btn_start.setText("继续")
+                self.status.showMessage("已暂停")
+                return
+            if state is RunState.PAUSED:
+                self.orchestrator.resume()
+                self.btn_start.setText("暂停")
+                self.status.showMessage("已继续")
+                return
+        self._on_start()
         cfg = self.collect_config()
         err = self._validate(cfg)
         if err:
@@ -842,7 +1077,7 @@ class MainWindow(QMainWindow):
         self.transcript.clear()
         self.judge_view.clear()
         self.lbl_topic_show.setText(
-            f"主题：{cfg.topic}" if cfg.mode is DebateMode.BRAINSTORM else f"辩题：{cfg.topic}"
+            self._topic_label_text(cfg)
         )
         self._refresh_mode_ui(cfg.mode)
         self.lbl_estimate.setText("")
@@ -863,7 +1098,12 @@ class MainWindow(QMainWindow):
 
         self.lbl_logdir.setText(f"日志：{self.orchestrator.session_dir}")
         mode_label = cfg.mode.label
-        kickoff_note = "，由引导者 C 开场出题" if cfg.mode is DebateMode.BRAINSTORM else "，含评估方 C"
+        if cfg.mode is DebateMode.DEVTEAM:
+            kickoff_note = "，由架构评测师 F 发布技术基线"
+        elif cfg.mode is DebateMode.BRAINSTORM:
+            kickoff_note = "，由引导者 C 开场出题"
+        else:
+            kickoff_note = "，含评估方 C"
         self._append_system(
             f"会话已启动（v{VERSION} · {mode_label}模式{kickoff_note}）。"
             f"日志目录：{self.orchestrator.session_dir}"
@@ -915,9 +1155,7 @@ class MainWindow(QMainWindow):
         self._stream_order.clear()
         self.transcript.clear()
         self.judge_view.clear()
-        self.lbl_topic_show.setText(
-            f"主题：{cfg.topic}" if cfg.mode is DebateMode.BRAINSTORM else f"辩题：{cfg.topic}"
-        )
+        self.lbl_topic_show.setText(self._topic_label_text(cfg))
         self._refresh_mode_ui(cfg.mode)
         self.lbl_estimate.setText("")
 
@@ -979,19 +1217,6 @@ class MainWindow(QMainWindow):
         if self.orchestrator:
             self._append_system("等待线程收敛超时，尝试强制中断…")
             self.orchestrator.stop(immediate=True)
-
-    def _on_pause(self) -> None:
-        if self.orchestrator is None:
-            return
-        state = self.orchestrator.state
-        if state is RunState.RUNNING:
-            self.orchestrator.pause()
-            self.btn_pause.setText("继续")
-            self.status.showMessage("已暂停")
-        elif state is RunState.PAUSED:
-            self.orchestrator.resume()
-            self.btn_pause.setText("暂停")
-            self.status.showMessage("已继续")
 
     # -- 运行参数（已移入设置窗口，主窗口不再有热更新控件） --------------
 
@@ -1203,10 +1428,10 @@ class MainWindow(QMainWindow):
             md = folded_head + "\n\n---\n\n" + md
         stream = self._stream_txt.get(Speaker.C.value)
         if stream:
-            c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
-            head = (f'<span style="color:#e0a84c; font-weight:700;">C 评估中…</span>'
+            terms = self._c_ui_terms()
+            head = (f'<span style="color:#e0a84c; font-weight:700;">C 评测中…</span>'
                     f'<span style="color:#c8b070; font-size:11px;">　🕐 {self._now()}</span>'
-                    f'<span style="color:#a89a7c;">（流式输出）</span>')
+                    f'<span style="color:#a89a7c;">（流式输出 · {terms["act"]}）</span>')
             md = (md + "\n\n---\n\n" if md else "") + f"{head}\n\n{stream}"
         self._apply_full_render(self.judge_view, md, streaming=bool(stream))
 
@@ -1230,10 +1455,10 @@ class MainWindow(QMainWindow):
             "轻度漂移": "#e0a84c",
             "严重离题": "#e06565",
         }.get(verdict, "#f0e8d5")
-        c_label = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
+        terms = self._c_ui_terms()
         turn = payload.get("turn", "?")
-        head = (f'<span style="color:{color}; font-weight:700;">⚖ 第 {turn} 轮{c_label}'
-                f'　判定：{verdict}</span>'
+        head = (f'<span style="color:{color}; font-weight:700;">⚖ 第 {turn} 轮{terms["act"]}'
+                f'　结论：{verdict}</span>'
                 f'<span style="color:#c8b070; font-size:11px;">　🕐 {self._now()}</span>')
 
         reasons = payload.get("reasons") or []
@@ -1244,20 +1469,17 @@ class MainWindow(QMainWindow):
 
         lines: list[str] = [head]
         if reasons:
-            what = "纠偏证据" if self._current_mode is DebateMode.BRAINSTORM else "漂移证据"
-            lines.append(f"**{what}**")
+            lines.append(f"**{terms['evidence']}**")
             lines.extend(f"- {r}" for r in reasons)
         if conflicts:
-            lines.append("**逻辑矛盾**")
+            lines.append("**工程/逻辑问题**")
             lines.extend(f"- ⚠ {c}" for c in conflicts)
         if chain:
-            what = "产出评估" if self._current_mode is DebateMode.BRAINSTORM else "推理链"
-            lines.append(f"**{what}**：{chain}")
+            lines.append(f"**{terms['output']}**：{chain}")
         md_body = "\n".join(lines)
         if reminder:
-            what = "引导双方" if self._current_mode is DebateMode.BRAINSTORM else "提醒双方"
             lines.append('')
-            lines.append(f'<span style="color:#eadaa8; font-weight:700;">{what}：</span>'
+            lines.append(f'<span style="color:#eadaa8; font-weight:700;">{terms["action"]}：</span>'
                          f'<span style="color:#f3e9d2;">{self._esc(reminder)}</span>')
             md_body = "\n".join(lines)
         if mup:
@@ -1388,33 +1610,35 @@ class MainWindow(QMainWindow):
         elif event_type == "judge":
             # C 判定到达：流式文本落定为正式判定
             self._append_judge(payload)
-            c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
-            self.status.showMessage(f"C {c_what}完成：{payload.get('verdict_label','')}")
+            terms = self._c_ui_terms()
+            self.status.showMessage(f"C {terms['act']}完成：{payload.get('verdict_label','')}")
         elif event_type == "finished":
             turns = payload.get("turns", 0)
             mem = payload.get("memory") or {}
-            c_what = "引导" if self._current_mode is DebateMode.BRAINSTORM else "监察"
+            terms = self._c_ui_terms()
             self._append_system(
                 f"会话结束。共完成 {turns} 轮。"
-                f"C 角色{c_what} {payload.get('judgements', 0)} 次；"
+                f"C 角色{terms['act']} {payload.get('judgements', 0)} 次；"
                 f"记忆：论点{mem.get('arguments', 0)}/共识{mem.get('consensus', 0)}"
                 f"/冲突{mem.get('conflicts', 0)}。"
                 f"记录：{payload.get('session_dir', '')}"
             )
-            self.btn_pause.setText("暂停")
             self._set_running_state(RunState.STOPPED)
             self.status.showMessage("已停止")
 
     def _set_running_state(self, state: RunState) -> None:
         self.card_status.value.setText(state.label)
         running = state in (RunState.RUNNING, RunState.PAUSED, RunState.STOPPING)
-        self.btn_start.setEnabled(not running)
+        # 单开关按钮：空闲可「开始对话」；运行可「暂停」；暂停可「继续」；
+        # 停止中不可点（等待收敛）。
+        self.btn_start.setEnabled(not running or state is RunState.PAUSED)
         self.btn_stop.setEnabled(running)
-        self.btn_pause.setEnabled(state in (RunState.RUNNING, RunState.PAUSED))
         if state is RunState.PAUSED:
-            self.btn_pause.setText("继续")
+            self.btn_start.setText("继续")
         elif state is RunState.RUNNING:
-            self.btn_pause.setText("暂停")
+            self.btn_start.setText("暂停")
+        else:
+            self.btn_start.setText("开始对话")
 
     def _apply_stats(self, snap: dict) -> None:
         self.card_elapsed.value.setText(str(snap.get("elapsed", "00:00:00")))
@@ -1534,6 +1758,14 @@ def _parse_cli_args(argv: list[str] | None = None) -> dict:
         if arg == "--config":
             out["config_path"], i = _next(i, arg)
             continue
+        if arg == "--role":
+            # 单 exe 多角色：--role game 表示本进程是博弈模块（entry.py 已剥离，
+            # 此处兜底直接运行 gui.py 的场景），跳过 flag 及其值即可。
+            if i + 1 < len(args) and not args[i + 1].startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
         if arg == "--auto-start":
             out["auto_start"] = True
         i += 1
@@ -1545,8 +1777,22 @@ def run_app(argv: list[str] | None = None) -> int:
     auto_start = cli["auto_start"]
     resume_dir = cli["resume_dir"]
 
-    app = QApplication.instance() or QApplication(list(argv or sys.argv))
+    # QApplication 只接收 [程序名]：Qt 6 对未知业务参数（--config/--topic 等）
+    # 会报 UNKNOWN_OPTION 并 qFatal 退出（PyInstaller 下暴露为窗口不出现）。
+    # 业务参数全部由 _parse_cli_args 手动解析，不进入 Qt。
+    _qv = list(argv if argv is not None else sys.argv)
+    _qt_argv = [_qv[0]] if _qv else [sys.argv[0]]
+    app = QApplication.instance() or QApplication(_qt_argv)
     app.setStyleSheet(STYLE + STATS_STYLE)
+
+    # 窗口/任务栏图标：优先加载内嵌/源码 assets/app.ico（打包环境经 sys._MEIPASS
+    # 找到 --add-data 带入的资产），找不到时 exe 自身已嵌入同一图标作兜底。
+    try:
+        _icon = _asset_path("app.ico")
+        if _icon:
+            app.setWindowIcon(QIcon(str(_icon)))
+    except Exception:  # noqa: BLE001
+        pass
 
     # R6 会话隔离：--config 指向子任务独立配置文件时，先加载它（含真实密钥还原），
     # 后续 apply_cli_config 在此基础上覆盖 topic/mode/log_root。
@@ -1568,6 +1814,13 @@ def run_app(argv: list[str] | None = None) -> int:
         MainWindow.WINDOW_TITLE_OVERRIDE = cli["window_title"]
 
     win = MainWindow()
+    # 窗口图标（与 app 级一致，确保任务栏/标题栏显示应用图标）
+    try:
+        _icon = _asset_path("app.ico")
+        if _icon:
+            win.setWindowIcon(QIcon(str(_icon)))
+    except Exception:  # noqa: BLE001
+        pass
     win.show()
 
     # R6：记录独立配置路径，后续「保存配置」写回该文件而非全局 config.json

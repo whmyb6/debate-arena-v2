@@ -42,7 +42,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="大模型对话博弈系统 v2 —— 无头运行入口",
     )
     p.add_argument("--topic", default=None, help="辩题/头脑风暴主题（覆盖 config.json）")
-    p.add_argument("--mode", choices=["debate", "brainstorm"], default=None,
+    p.add_argument("--mode", choices=["debate", "brainstorm", "devteam"], default=None,
                    help="运行模式（默认读 config.json）")
     p.add_argument("--max-turns", type=int, default=0,
                    help="最多运行轮数（0=无限；断点恢复时以「断点前累计轮数」为基数，"

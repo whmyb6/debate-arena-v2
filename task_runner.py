@@ -24,12 +24,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from version import MANAGER_VERSION, TASKS_SCHEMA_VERSION  # noqa: E402
+from version import MANAGER_VERSION, TASKS_SCHEMA_VERSION, get_data_root  # noqa: E402
 
-PROJECT_DIR = Path(__file__).resolve().parent
-VENV_PYTHON = PROJECT_DIR / ".venv" / "Scripts" / "python.exe"
-CLI_ENTRY = PROJECT_DIR / "cli.py"
-GUI_ENTRY = PROJECT_DIR / "gui.py"
+# 项目根 = 数据根（源码模式=代码目录；exe 打包模式=exe 所在目录）。
+# 所有运行数据（runner_logs/tasks.json/logs）都落在数据根下，
+# 保证 PyInstaller 打包后 exe 可整体搬移且数据可见。
+PROJECT_DIR = get_data_root()
 RUNNER_LOG_DIR = PROJECT_DIR / "runner_logs"
 TASKS_FILE = RUNNER_LOG_DIR / "tasks.json"
 STALE_AFTER_SECONDS = 20 * 60   # adopted 任务 events.jsonl 超过该时长未写新事件视为停滞
@@ -103,6 +103,7 @@ class TaskState:
     finished_at: str | None = None
     turns: int = 0
     total_tokens: int = 0
+    fail_count: int = 0          # A/B/C 调用失败总数（来自 live_stats 的 a/b/c_failures）
     error: str | None = None
     manual_start: bool = False   # 由 start_task() 手动排队（本次拉起的通行证）
     # 事件流增量聚合缓存：_last_ev_tail_off 记录已聚合到的文件字节偏移，
@@ -143,6 +144,7 @@ class TaskState:
             "finished_at": self.finished_at,
             "turns": self.turns,
             "total_tokens": self.total_tokens,
+            "fail_count": self.fail_count,
             "error": self.error,
         }
 
@@ -246,6 +248,7 @@ class TaskRunner:
                         st.status = saved_status
                     st.turns = int(d.get("turns", 0) or 0)
                     st.total_tokens = int(d.get("total_tokens", 0) or 0)
+                    st.fail_count = int(d.get("fail_count", 0) or 0)
                     # 结构性改写：不再自动恢复/自动续跑。上次为 running 的任务
                     # 重启后先置 stopped；真实进程是否仍在运行由 reconcile_running()
                     # 扫描确认（独立运行的博弈进程会被重新纳管为 running）。
@@ -276,6 +279,7 @@ class TaskRunner:
                         "status": st.status,
                         "turns": st.turns,
                         "total_tokens": st.total_tokens,
+                        "fail_count": st.fail_count,
                     }
                     for st in self._states.values()
                 ],
@@ -760,6 +764,12 @@ class TaskRunner:
 
     def _spawn_process(self, st: TaskState) -> tuple[subprocess.Popen | None, str | None]:
         cmd = self._spawn_command(st)
+        # 子任务环境：frozen 模式业务参数经 LLMA_TASK_ARGS 环境变量传递
+        # （onefile bootloader 传 ≥3 命令行参数会静默失败 —— entry.py 约定）。
+        env = None
+        if getattr(sys, "frozen", False) and getattr(self, "_task_args_env", None):
+            env = dict(os.environ)
+            env["LLMA_TASK_ARGS"] = self._task_args_env
         # GUI 实例需要显示窗口：不设 CREATE_NO_WINDOW（否则 pythonw 拉起时无窗口）。
         # headless CLI 任务则屏蔽控制台窗口，避免弹出黑框。
         creationflags = 0
@@ -788,11 +798,31 @@ class TaskRunner:
             log_root.mkdir(parents=True, exist_ok=True)
             out_f = open(log_root / "stdout.log", "a", encoding="utf-8", errors="replace")
             try:
-                proc = subprocess.Popen(
-                    cmd, cwd=str(PROJECT_DIR), creationflags=creationflags,
-                    stdout=out_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                    text=True, encoding="utf-8", errors="replace",
-                )
+                try:
+                    proc = subprocess.Popen(
+                        cmd, cwd=str(PROJECT_DIR), creationflags=creationflags,
+                        env=env,
+                        stdout=out_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                        text=True, encoding="utf-8", errors="replace",
+                    )
+                except OSError as e:
+                    # WinError 5（拒绝访问）：宿主进程处于受限 Job Object 时
+                    # CREATE_BREAKAWAY_FROM_JOB 会被拒绝。降级去掉该标志重试，
+                    # 保证沙箱/托管环境下仍能拉起子任务（仅失去 Job 脱离能力）。
+                    if getattr(e, "winerror", None) == 5 and (
+                            creationflags & getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)):
+                        self._logger.warning(
+                            "CREATE_BREAKAWAY_FROM_JOB 被宿主 Job 拒绝（WinError 5），"
+                            "降级重试（去掉 BREAKAWAY）…")
+                        _cf = creationflags & ~getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+                        proc = subprocess.Popen(
+                            cmd, cwd=str(PROJECT_DIR), creationflags=_cf,
+                            env=env,
+                            stdout=out_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            text=True, encoding="utf-8", errors="replace",
+                        )
+                    else:
+                        raise
             finally:
                 out_f.close()
             return proc, None
@@ -826,6 +856,34 @@ class TaskRunner:
             self._logger.warning("生成子任务独立配置失败（回退全局 config.json）: %s", e)
         return cfg_path
 
+    def _child_entry_gui(self) -> list[str] | None:
+        """gui 子任务的可执行入口。
+
+        源码模式：venv pythonw + gui.py（原行为，无控制台）；
+        exe 打包模式：复用 **当前 exe 自身** + `--role game` 参数——
+        单 exe 同时承载管理器与博弈模块，不再依赖独立的「博弈系统.exe」。
+        """
+        if getattr(sys, "frozen", False):
+            return [str(sys.executable), "--role", "game"]
+        py_exec = PROJECT_DIR / ".venv" / "Scripts" / "pythonw.exe"
+        return [str(py_exec), str(PROJECT_DIR / "gui.py")]
+
+    def _child_entry_cli(self) -> list[str] | None:
+        """headless CLI 子任务入口。
+
+        源码模式：venv python + cli.py（无窗口）；
+        exe 打包模式：单 exe 只承载 GUI（管理器+博弈模块），headless CLI
+        开发者入口不打包——headless/resumable 任务在 exe 模式下明确不可用，
+        管理器新建任务均为 gui 模式，不会触达此分支（兼容防护）。
+        """
+        if getattr(sys, "frozen", False):
+            self._logger.error(
+                "exe 模式不支持 headless/resumable CLI 子任务（单 exe 仅含 GUI 角色，"
+                "管理器新建任务均为 GUI 模式）")
+            return None
+        venv_py = PROJECT_DIR / ".venv" / "Scripts" / "python.exe"
+        return [str(venv_py), str(PROJECT_DIR / "cli.py")]
+
     def _spawn_command(self, st: TaskState) -> list[str]:
         """构造子进程启动命令（纯函数，便于单测验证）。"""
         if st.spec.managed_by == "resumable":
@@ -848,7 +906,10 @@ class TaskRunner:
                     sess_arg = str(st.log_dir)
             else:
                 sess_arg = f"logs/{sess_name}"
-            cmd = [str(VENV_PYTHON), str(CLI_ENTRY), "--resume-session", sess_arg]
+            cli_entry = self._child_entry_cli()
+            if cli_entry is None:
+                return ["__MISSING_CLI_ENTRY__"]
+            cmd = [*cli_entry, "--resume-session", sess_arg]
             if st.spec.max_turns > 0:
                 cmd += ["--max-turns", str(st.spec.max_turns)]
             return cmd
@@ -862,7 +923,10 @@ class TaskRunner:
                 sess_arg = str(st.log_dir.relative_to(PROJECT_DIR))
             else:
                 sess_arg = f"logs/{sess_name}"
-            cmd = [str(VENV_PYTHON), str(CLI_ENTRY), "--resume-session", sess_arg]
+            cli_entry = self._child_entry_cli()
+            if cli_entry is None:
+                return ["__MISSING_CLI_ENTRY__"]
+            cmd = [*cli_entry, "--resume-session", sess_arg]
             if st.spec.max_turns > 0:
                 cmd += ["--max-turns", str(st.spec.max_turns)]
             return cmd
@@ -876,27 +940,41 @@ class TaskRunner:
             # --resume 从上次断点继续（轮次/Token 连续）；否则 --auto-start 新会话。
             # R6 会话隔离：为每个子任务生成独立 config（从全局复制 + 覆盖 topic），
             # 传 --config <runner_logs/<id>/config.json>，互不踩全局配置。
-            cfg_path = self._ensure_task_config(st)
-            py_exec = PROJECT_DIR / ".venv" / "Scripts" / "pythonw.exe"
-            cmd = [str(py_exec), str(GUI_ENTRY),
-                   "--config", str(cfg_path),
-                   "--topic", st.spec.topic,
-                   "--mode", st.spec.mode,
-                   "--window-title", st.spec.name]
+            # exe 打包模式：入口 = 当前 exe 自身 + --role game（单 exe 多角色），
+            # 业务参数经环境变量 LLMA_TASK_ARGS 传递（onefile bootloader 传 ≥3
+            # 命令行参数会静默失败）；源码模式直接命令行传（无此限制）。
+            entry = self._child_entry_gui()
+            if entry is None:
+                return ["__MISSING_GUI_ENTRY__"]
+            task_args = [
+                "--config", str(cfg_path := self._ensure_task_config(st)),
+                "--topic", st.spec.topic,
+                "--mode", st.spec.mode,
+                "--window-title", st.spec.name,
+            ]
             resume_sess = self._latest_gui_session(st.log_dir)
             if resume_sess is not None:
-                cmd += ["--resume", str(resume_sess)]
-                cmd += ["--log-root", str(st.log_dir)]
+                task_args += ["--resume", str(resume_sess)]
+                task_args += ["--log-root", str(st.log_dir)]
             else:
                 if st.log_dir is not None:
-                    cmd += ["--log-root", str(st.log_dir)]
-                cmd += ["--auto-start"]
+                    task_args += ["--log-root", str(st.log_dir)]
+                task_args += ["--auto-start"]
+            if getattr(sys, "frozen", False):
+                # 单 exe 多角色：命令行只留 --role game，业务参数走环境变量
+                cmd = [*entry]  # entry 已是 [exe, --role, game]
+                self._task_args_env = json.dumps(task_args, ensure_ascii=False)
+            else:
+                cmd = [*entry] + task_args
             return cmd
 
         # R6 会话隔离：所有子任务（含 headless runner 任务）都用独立配置，
         # 避免多任务并发读写全局 config.json 互相覆盖主题/参数。
         cfg_path = self._ensure_task_config(st)
-        cmd = [str(VENV_PYTHON), str(CLI_ENTRY),
+        cli_entry = self._child_entry_cli()
+        if cli_entry is None:
+            return ["__MISSING_CLI_ENTRY__"]
+        cmd = [*cli_entry,
                "--config", str(cfg_path),
                "--topic", st.spec.topic,
                "--mode", st.spec.mode]
@@ -1391,7 +1469,24 @@ class TaskRunner:
                 if data.get("valid") and data.get("total_tokens", 0):
                     st.turns = int(data.get("turns_completed", st.turns) or st.turns)
                     st.total_tokens = int(data.get("total_tokens", 0))
+                    # 失败次数：A/B/C 三方调用失败数之和（与窗口统计同口径）
+                    st.fail_count = (
+                        int(data.get("a_failures", 0) or 0)
+                        + int(data.get("b_failures", 0) or 0)
+                        + int(data.get("c_failures", 0) or 0)
+                    )
                     return  # 已取到窗口权威值，与子任务完全一致
+            # 1b) live_stats 存在但 valid/total_tokens 不满足时也尽量读失败数
+            if live is not None and live.exists():
+                try:
+                    data = json.loads(live.read_text(encoding="utf-8"))
+                    st.fail_count = (
+                        int(data.get("a_failures", 0) or 0)
+                        + int(data.get("b_failures", 0) or 0)
+                        + int(data.get("c_failures", 0) or 0)
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             # 2) 断点兜底：state.json（每轮结束落盘，窗口关闭后仍有最后值）
             if st_file is not None and st_file.exists():
                 data = json.loads(st_file.read_text(encoding="utf-8"))

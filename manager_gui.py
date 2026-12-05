@@ -18,24 +18,30 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import os
 import subprocess
 import sys
 import time
 from ctypes import wintypes
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
 # ---------------------------------------------------------------------------
 # 单实例互斥体（R2：防止双 manager 实例并发调度、双写 tasks.json）
 # ---------------------------------------------------------------------------
 #: 命名互斥体：同一会话同用户同时只能有一个管理器窗口。
 #: 第二个实例启动时打开既有实例持有的 mutex，提示并尝试前置已有窗口后退出。
-_MANAGER_MUTEX_NAME = "Local\\TriLLMArena_MultiTaskManager_1_0"
-_create_mutex_ex = ctypes.windll.kernel32.CreateMutexW
-_open_mutex = ctypes.windll.kernel32.OpenMutexW
+#: 注意：互斥体名须项目唯一——本目录是自 debate-arena-v2 拷贝的独立项目，
+#: 若沿用原名会与原项目管理器（仍在运行）共享互斥体，永远误判「已在运行」。
+_MANAGER_MUTEX_NAME = "Local\\TriLLMArena_MultiTaskManager_GM3_1_0"
+# 关键坑（R2-修复1）：CreateMutexW **成功创建**新互斥体时不保证重置
+# GetLastError，QApplication 深色样式绘制期间残留的 183 会让唯一实例
+# 误判「已在运行」。必须先 SetLastError(0) 清零，再 CreateMutexW、读错误码。
+# use_last_error=True：ctypes 需显式开启才能可靠读取 GetLastError。
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_set_last_error = _k32.SetLastError
+_create_mutex_ex = _k32.CreateMutexW
+_open_mutex = _k32.OpenMutexW
 _acquire_err = ctypes.get_last_error  # type: ignore[attr-defined]
 
 _ERROR_ALREADY_EXISTS = 183  # ERROR_ALREADY_EXISTS
@@ -51,11 +57,14 @@ def _manager_single_instance_gate() -> bool:
     _create_mutex_ex.argtypes = [
         wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR,
     ]
+    # 先清零 last-error：CreateMutex 成功时不保证重置 GetLastError，
+    # 残留错误码（如 QApplication 绘制期间留下的 183）会导致唯一实例误判。
+    _set_last_error(0)
     h = _create_mutex_ex(None, True, _MANAGER_MUTEX_NAME)
     if not h:
         return True   # 系统拒绝创建（罕见）——不阻塞启动
-    from ctypes import get_last_error
-    if get_last_error() == _ERROR_ALREADY_EXISTS:
+    err = _acquire_err()
+    if err == _ERROR_ALREADY_EXISTS:
         _focus_existing_manager_window()
         return False
     # 持有互斥体直到进程结束：存到模块级防止被 GC 提前释放
@@ -103,7 +112,7 @@ def _focus_existing_manager_window() -> None:
     user32.SetForegroundWindow(hwnd)
 
 from PySide6.QtCore import QSettings, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtGui import QColor, QIcon  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
@@ -127,9 +136,34 @@ from version import (  # noqa: E402
     TASKS_SCHEMA_VERSION,
     manager_full_title,
     manager_version_string,
+    get_data_root,
 )
 
+# 数据根 = 源码时代码目录 / 打包时 exe 所在目录（保证 runner_logs/logs 在 exe 旁）
+ROOT = get_data_root()
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from task_runner import TaskRunner  # noqa: E402
+
+
+def _asset_path(*parts: str) -> Path | None:
+    """定位打包内嵌/源码 assets 资源（返回存在的路径或 None）。
+
+    优先 PyInstaller 解压目录 sys._MEIPASS（--add-data 打包的资产落在此处），
+    回退到源码目录 assets/。找不到返回 None 而非抛异常，
+    调用方据此跳过图标设置（exe 自身已嵌入 exe 图标做兜底）。
+    """
+    for base in (
+        getattr(sys, "_MEIPASS", None),
+        ROOT,
+    ):
+        if not base:
+            continue
+        cand = Path(base) / "assets" / Path(*parts)
+        if cand.exists():
+            return cand
+    return None
 
 DARK_QSS = """
 QMainWindow, QDialog { background: #12151a; }
@@ -305,6 +339,7 @@ class AddTaskDialog(QDialog):
 
         from PySide6.QtWidgets import QComboBox
         self.cmb_mode = QComboBox()
+        self.cmb_mode.addItem("多人开发团队", "devteam")
         self.cmb_mode.addItem("头脑风暴", "brainstorm")
         self.cmb_mode.addItem("辩论", "debate")
         form.addRow("模式", self.cmb_mode)
@@ -341,6 +376,13 @@ class ManagerWindow(QMainWindow):
         super().__init__()
         self.runner = runner
         self.setWindowTitle(manager_full_title())
+        # 窗口级图标（标题栏/任务栏）：与 exe 图标一致
+        try:
+            _icon = _asset_path("app.ico")
+            if _icon:
+                self.setWindowIcon(QIcon(str(_icon)))
+        except Exception:  # noqa: BLE001
+            pass
         self.resize(1020, 580)
 
         central = QWidget()
@@ -365,9 +407,9 @@ class ManagerWindow(QMainWindow):
         root.addLayout(top)
 
         # ---- 表格 ----
-        self.table = QTableWidget(0, 9)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels(
-            ["任务名", "主题", "模式", "状态", "轮次", "Token", "PID", "最近活跃", "日志目录"]
+            ["任务名", "主题", "模式", "状态", "轮次", "Token", "失败", "PID", "最近活跃", "日志目录"]
         )
         # 所有列 Interactive：用户可自由拖拽列边界调整宽度（含任务名/主题）。
         # 预设合理的初始宽度；窗口放大时保持用户设定，不强制拉伸。
@@ -377,11 +419,18 @@ class ManagerWindow(QMainWindow):
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(60)
         self._settings = QSettings("Tri-LLM-Arena", "manager-columns")
-        default_widths = (160, 200, 64, 70, 60, 90, 70, 84, 180)
+        default_widths = (160, 200, 64, 70, 60, 90, 56, 70, 84, 180)
         for c, w in enumerate(default_widths):
             saved = self._settings.value(f"col{c}", w, type=int)
             self.table.setColumnWidth(c, max(40, int(saved)))
         hdr.sectionResized.connect(self._on_column_resized)
+        # 行高可调（尺寸可变）：行分隔线按住可垂直拖拽，行高变化持久化保留
+        self.table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive)
+        self.table.verticalHeader().setDefaultSectionSize(
+            max(24, int(self._settings.value("rowHeight", 30, type=int))))
+        self.table.verticalHeader().sectionResized.connect(
+            self._on_row_resized)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -517,23 +566,58 @@ class ManagerWindow(QMainWindow):
         中正确显示运行状态、并支持「停止选中」按钮终止）。
         task_name：非 None 时作为 --window-title，保证窗口标题=任务名。
         sdir 可为 None：无候选会话时不给 --resume，由 v2 新建会话。
+
+        exe 打包模式：复用当前 exe 自身 + `--role game`（单 exe 多角色），
+        不再需要独立的「博弈系统.exe」。业务参数经 LLMA_TASK_ARGS 环境变量
+        传给子进程（onefile bootloader 传 ≥3 命令行参数会静默失败）。
         """
-        pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
-        if not pyw.exists():
-            QMessageBox.critical(self, "启动失败", f"未找到 pythonw.exe：{pyw}")
-            return
-        cmd = [str(pyw), str(ROOT / "gui.py")]
-        if sdir is not None:
-            cmd += ["--resume", str(sdir)]
-        if task_name:
-            cmd += ["--window-title", task_name]
+        env = None
+        if getattr(sys, "frozen", False):
+            # PyInstaller 打包：入口 = 当前 exe 自身 + --role game；
+            # --resume/--window-title 打包进 LLMA_TASK_ARGS 环境变量
+            cmd = [str(sys.executable), "--role", "game"]
+            task_args: list[str] = []
+            if sdir is not None:
+                task_args += ["--resume", str(sdir)]
+            if task_name:
+                task_args += ["--window-title", task_name]
+            if task_args:
+                import json as _json
+                env = dict(os.environ)
+                env["LLMA_TASK_ARGS"] = _json.dumps(task_args, ensure_ascii=False)
+        else:
+            pyw = ROOT / ".venv" / "Scripts" / "pythonw.exe"
+            if not pyw.exists():
+                QMessageBox.critical(self, "启动失败", f"未找到 pythonw.exe：{pyw}")
+                return
+            cmd = [str(pyw), str(ROOT / "gui.py")]
+            if sdir is not None:
+                cmd += ["--resume", str(sdir)]
+            if task_name:
+                cmd += ["--window-title", task_name]
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(ROOT),
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                close_fds=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(ROOT),
+                    env=env,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    close_fds=True,
+                )
+            except OSError as e:
+                if getattr(e, "winerror", None) == 5:
+                    # 受限 Job Object 下 BREAKAWAY 被拒（WinError 5）：跟随
+                    # task_runner 的降级策略，仅保留 CREATE_NO_WINDOW 重试。
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(ROOT),
+                        env=env,
+                        creationflags=subprocess.CREATE_NO_WINDOW
+                        & ~getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0),
+                        close_fds=True,
+                    )
+                else:
+                    raise
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(self, "启动失败", f"无法启动 v2 界面:\n{e}")
             return
@@ -631,6 +715,7 @@ class ManagerWindow(QMainWindow):
                 s["status"],
                 str(s["turns"]),
                 f"{s['total_tokens']:,}" if s["total_tokens"] else "-",
+                str(s["fail_count"]) if s.get("fail_count") else "-",
                 str(s["pid"]) if s["pid"] else "-",
                 self._activity_label(s),
                 log_dir,
@@ -641,9 +726,14 @@ class ManagerWindow(QMainWindow):
                     item.setForeground(Qt.GlobalColor.white)
                     item.setBackground(self._color_for_status(s["status"]))
                     item.setTextAlignment(Qt.AlignCenter)
+                if col == 6 and s.get("fail_count"):
+                    # 失败次数：红色高亮（>0 时），提示关注异常
+                    item.setForeground(Qt.GlobalColor.white)
+                    item.setBackground(QColor("#c0392b"))
+                    item.setTextAlignment(Qt.AlignCenter)
                 if col == 0:
                     item.setData(Qt.UserRole, s["task_id"])
-                elif col == 8:
+                elif col == 9:
                     item.setToolTip(s["log_dir"] or "")
                 self.table.setItem(row, col, item)
         self._report_snapshot(snaps)
@@ -671,6 +761,15 @@ class ManagerWindow(QMainWindow):
             for c in range(hdr.count()):
                 self._settings.setValue(f"col{c}", self.table.columnWidth(c))
             self._settings.sync()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_row_resized(self, row: int, _old_h: int, new_h: int) -> None:
+        """行高调整后持久化（QSettings），重启管理器仍保留。"""
+        try:
+            if new_h > 0:
+                self._settings.setValue("rowHeight", new_h)
+                self._settings.sync()
         except Exception:  # noqa: BLE001
             pass
 
@@ -737,8 +836,19 @@ def run_manager() -> int:
         )
     except Exception:
         pass
-    app = QApplication.instance() or QApplication(sys.argv)
+    # 只把程序名交给 QApplication：Qt 6 对未知业务参数（--config/--role 等）
+    # 会 UNKNOWN_OPTION + qFatal 退出，业务参数由各入口自行解析。
+    _qv = list(sys.argv)
+    _qt_argv = [_qv[0]] if _qv else []
+    app = QApplication.instance() or QApplication(_qt_argv)
     app.setStyleSheet(DARK_QSS)
+    # 应用/窗口图标：与 exe 图标一致（内嵌/源码资产，打包环境经 sys._MEIPASS 定位）
+    try:
+        _icon = _asset_path("app.ico")
+        if _icon:
+            app.setWindowIcon(QIcon(str(_icon)))
+    except Exception:  # noqa: BLE001
+        pass
     # R2 单实例：已有管理器在运行 → 提示并退出（互斥体由首个实例持有）
     if not _manager_single_instance_gate():
         QMessageBox.information(

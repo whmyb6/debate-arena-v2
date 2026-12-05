@@ -38,3 +38,6 @@ Thumbs.db
 # ---- 分析类临时结果 ----
 analysis_*.md.bak
 .config.lock
+
+# ---- WorkBuddy 系统目录（不提交）----
+.workbuddy/

@@ -101,7 +101,7 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
         self.stats = RunStats()
 
         # 长期记忆（v2 核心）
-        self.memory = LongMemory(topic=config.topic)
+        self.memory = LongMemory(topic=config.topic, mode=config.mode)
         self.ctx.set_memory(self.memory)
         self.ctx.set_topic(config.topic)
 
@@ -173,6 +173,19 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
     def is_brainstorm(self) -> bool:
         """是否为头脑风暴模式。"""
         return self.config.mode is DebateMode.BRAINSTORM
+
+    @property
+    def is_devteam(self) -> bool:
+        """是否为多人开发团队模式。"""
+        return self.config.mode is DebateMode.DEVTEAM
+
+    def _mode_key(self) -> str:
+        """统一模式键：devteam / brainstorm / debate，用于提示词/日志措辞。"""
+        if self.is_devteam:
+            return "devteam"
+        if self.is_brainstorm:
+            return "brainstorm"
+        return "debate"
 
     @property
     def state(self) -> RunState:
@@ -320,9 +333,13 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
         # 断点续跑：若已恢复历史轮次，从下一轮开始（不重放旧轮）。
         # 新会话时 ctx.total_turns == 0，与旧行为一致。
         resumed_turns = self.ctx.total_turns
-        # 头脑风暴开场 C 出题：仅新会话执行一次；断点恢复后不再重复。
-        if self.is_brainstorm and resumed_turns == 0:
-            self._kickoff()
+        # 开场引导：头脑风暴 = C 出题；多人开发团队 = F 架构师发布初始技术基线
+        # 仅新会话执行一次；断点恢复后不再重复。
+        if resumed_turns == 0:
+            if self.is_brainstorm:
+                self._kickoff()
+            elif self.is_devteam:
+                self._kickoff_devteam()
 
         turn_index = resumed_turns
         if resumed_turns:
@@ -483,6 +500,64 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
         finally:
             self._bind_c_stream(None)
 
+    def _kickoff_devteam(self) -> None:
+        """多人开发团队开场：架构评测师 F 发布初始技术基线（会话第一轮前执行）。"""
+        self._emit("calling", {"speaker": "C", "turn": 0,
+                               "model": self.config.speaker_c.model, "purpose": "kickoff_devteam"})
+        self._emit("log", {"message": "开发团队启动：架构评测师 F 正在发布技术基线…"})
+
+        def on_record(record: JudgeRecord, messages, result) -> None:
+            self._record_judge(record, messages, result, 0)
+            self._emit("log", {
+                "message": (
+                    "架构评测师 F 已发布技术基线：" + "；".join(record.reasons)[:160]
+                    if record.reasons else "架构评测师 F 已发布技术基线"
+                )
+            })
+
+        self._bind_c_stream(0)
+        try:
+            self.judicator.kickoff_devteam(
+                turn_index=0,
+                on_record=on_record,
+            )
+        finally:
+            self._bind_c_stream(None)
+
+    def _speaker_fail_text(self, speaker: Speaker) -> str:
+        """指定角色调用失败/中断的措辞（按运行模式）。"""
+        if self.is_devteam:
+            return {
+                Speaker.A: "业务需求方D调用失败或已停止",
+                Speaker.B: "开发工程师E调用失败",
+            }.get(speaker, "成员调用失败")
+        if self.is_brainstorm:
+            return {
+                Speaker.A: "发散方调用失败或已停止",
+                Speaker.B: "挑战方调用失败",
+            }.get(speaker, "调用失败")
+        return {
+            Speaker.A: "提问方调用失败或已停止",
+            Speaker.B: "回答方调用失败",
+        }.get(speaker, "调用失败")
+
+    def _speaker_stop_text(self, speaker: Speaker) -> str:
+        """用户主动停止时未继续请求某角色的措辞。"""
+        if self.is_devteam:
+            return {
+                Speaker.A: "用户停止：未继续请求业务需求方D",
+                Speaker.B: "用户停止：未继续请求开发工程师E",
+            }.get(speaker, "用户停止")
+        if self.is_brainstorm:
+            return {
+                Speaker.A: "用户停止：未继续请求发散方",
+                Speaker.B: "用户停止：未继续请求挑战方",
+            }.get(speaker, "用户停止")
+        return {
+            Speaker.A: "用户停止：未继续请求提问方",
+            Speaker.B: "用户停止：未继续请求回答方",
+        }.get(speaker, "用户停止")
+
     # -- A2 后台线程硬超时看门狗 ------------------------------------------
 
     def _run_one_turn(self, turn_index: int) -> None:
@@ -492,11 +567,11 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
 
         self.journal.log_turn_start(turn_index)
 
-        # ---- A 提问 / 发散 ----
+        # ---- A 提问 / 发散 / 提需求 ----
         q = self._invoke(Speaker.A, turn_index)
         if self._stopped_before_continue() or q is None:
             turn.failed = True
-            turn.error = "发散方调用失败或已停止" if self.is_brainstorm else "提问方调用失败或已停止"
+            turn.error = self._speaker_fail_text(Speaker.A)
             self._consecutive_failures += 1
             self.stats.record_turn(failed=True)
             self.ctx.append_turn(turn)
@@ -511,10 +586,10 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
             "turn": turn_index, "text": q,
         })
 
-        # ---- B 回答 / 挑战 ----
+        # ---- B 回答 / 挑战 / 开发实现 ----
         if self._stop_event.is_set():
             turn.failed = True
-            turn.error = "用户停止：未继续请求挑战方" if self.is_brainstorm else "用户停止：未继续请求回答方"
+            turn.error = self._speaker_stop_text(Speaker.B)
             self.stats.record_interrupted()
             self.ctx.append_turn(turn)
             self.journal.log_turn_end(turn, interrupted=True)
@@ -539,7 +614,7 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
             self.stats.record_turn(failed=False)
         else:
             turn.failed = True
-            turn.error = turn.error or ("挑战方调用失败" if self.is_brainstorm else "回答方调用失败")
+            turn.error = turn.error or self._speaker_fail_text(Speaker.B)
             self._consecutive_failures += 1
             self.stats.record_turn(failed=True)
 
@@ -550,8 +625,12 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
                 interval=self.config.summary_interval,
             )
 
-        # C 评估（每 judge_interval 轮）
-        self._judge_if_due(turn_index)
+        # C 评估（每 judge_interval 轮；dev-team 模式 F 架构师默认每轮评估，
+        # 保证"指导 D 提需求、指导 E 改代码"的监督闭环连续不断）
+        if self.is_devteam:
+            self._judge_if_due(turn_index, force=True)
+        else:
+            self._judge_if_due(turn_index)
 
         # 实时保存：每轮结束即把运行时状态原子写盘（v2.6.0 断点恢复）。
         # C 评估若与本轮同批，则评估线程完成前此快照可能不含最新 C 记忆；
@@ -624,20 +703,35 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
         #  - 只要 C 给了提醒，就注入下一轮 A/B 的指令
         if record.reminder:
             self.ctx.set_c_reminder(record.reminder)
-        #  - 严重离题时强制回锚
+        #  - 严重离题时强制回锚（dev-team 模式下 F 在 reminder 中给出指导，
+        #    不按"跑题"语义回锚，这里仅对 debate/brainstorm 生效）
         if verdict in (DriftVerdict.DRIFTING.value, DriftVerdict.SEVERELY_OFF.value):
-            who = "引导者" if self.is_brainstorm else "评估方 C"
-            self.journal.log_event(
-                "c_drift_verdict", turn=turn_index, verdict=verdict,
-                reasons=record.reasons,
-            )
-            self._emit("log", {
-                "message": (
-                    f"{who}判定第 {turn_index} 轮附近对话"
-                    f"「{verdict_label}」：{('；'.join(record.reasons))[:120]}"
-                ),
-                "level": "warning",
-            })
+            if self.is_devteam:
+                who = "架构评测师F"
+                self.journal.log_event(
+                    "f_review_verdict", turn=turn_index, verdict=verdict,
+                    reasons=record.reasons,
+                )
+                self._emit("log", {
+                    "message": (
+                        f"{who}第 {turn_index} 轮评估「{verdict_label}」："
+                        f"{('；'.join(record.reasons))[:120]}"
+                    ),
+                    "level": "warning",
+                })
+            else:
+                who = "引导者" if self.is_brainstorm else "评估方 C"
+                self.journal.log_event(
+                    "c_drift_verdict", turn=turn_index, verdict=verdict,
+                    reasons=record.reasons,
+                )
+                self._emit("log", {
+                    "message": (
+                        f"{who}判定第 {turn_index} 轮附近对话"
+                        f"「{verdict_label}」：{('；'.join(record.reasons))[:120]}"
+                    ),
+                    "level": "warning",
+                })
 
         self._emit("judge", {
             "turn": turn_index,
@@ -687,7 +781,12 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
             if force_anchor:
                 self.journal.log_event("drift_detected", turn=turn_index,
                                        action="force_anchor")
-                action_label = "引导纠偏" if self.is_brainstorm else "已强制回锚"
+                if self.is_devteam:
+                    action_label = "已强制回到需求主线"
+                elif self.is_brainstorm:
+                    action_label = "引导纠偏"
+                else:
+                    action_label = "已强制回锚"
                 self._emit("log", {
                     "message": f"检测到话题漂移，第 {turn_index} 轮{action_label}",
                     "level": "warning",

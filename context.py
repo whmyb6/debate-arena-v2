@@ -286,7 +286,12 @@ class ConversationContext:
 
             # --- 1. system ---
             sys_text = (system_prompt or "").strip()
-            topic_label = "本次辩题" if self.mode is DebateMode.DEBATE else "本次头脑风暴主题"
+            if self.mode is DebateMode.DEVTEAM:
+                topic_label = "本次开发业务主题"
+            elif self.mode is DebateMode.DEBATE:
+                topic_label = "本次辩题"
+            else:
+                topic_label = "本次头脑风暴主题"
             if include_topic_in_system and self.topic.strip():
                 sys_text = (
                     f"{sys_text}\n\n【{topic_label}】{self.topic.strip()}"
@@ -295,7 +300,12 @@ class ConversationContext:
                 )
             summary = self._build_summary_text()
             if summary:
-                summary_label = "历史共识摘要" if self.mode is DebateMode.DEBATE else "阶段性成果摘要"
+                if self.mode is DebateMode.DEVTEAM:
+                    summary_label = "工程演进摘要"
+                elif self.mode is DebateMode.DEBATE:
+                    summary_label = "历史共识摘要"
+                else:
+                    summary_label = "阶段性成果摘要"
                 if sys_text:
                     sys_text = f"{sys_text}\n\n【{summary_label}】{summary}"
                 else:
@@ -349,6 +359,13 @@ class ConversationContext:
     def _with_anchor(self, instruction: str) -> str:
         if not self.topic.strip():
             return instruction
+        if self.mode is DebateMode.DEVTEAM:
+            return (
+                f"{instruction}\n\n"
+                f"【回锚提醒】本次开发业务主题是「{self.topic.strip()}」。"
+                "请停止纠缠与实现无关的枝节，回到业务需求主线，"
+                "继续推进 D 的需求演进、E 的落地与 F 的评估闭环。"
+            )
         if self.mode is DebateMode.BRAINSTORM:
             return (
                 f"{instruction}\n\n"
@@ -364,8 +381,13 @@ class ConversationContext:
         )
 
     def _with_c_reminder(self, instruction: str) -> str:
-        """把评估方 C / 引导者 C 的最近提醒附加到本轮指令（监督闭环）。"""
-        label = "引导者C提醒" if self.mode is DebateMode.BRAINSTORM else "评估方C提醒"
+        """把评估方 C / 引导者 C / 架构评测师 F 的最近提醒附加到本轮指令（监督闭环）。"""
+        if self.mode is DebateMode.DEVTEAM:
+            label = "架构评测师F指导"
+        elif self.mode is DebateMode.BRAINSTORM:
+            label = "引导者C提醒"
+        else:
+            label = "评估方C提醒"
         return (
             f"{instruction}\n\n"
             f"【{label}】{self._c_reminder}"
@@ -440,12 +462,29 @@ class ConversationContext:
 
         对抗辩论：A 提问 / B 回答。
         头脑风暴：A 发散 / B 挑战。
+        多人开发团队：A=业务需求方D 提/精化需求 / B=开发工程师E 落地实现。
         """
         with self._lock:
             is_first = not any(not t.failed for t in self._turns)
+        devteam = self.mode is DebateMode.DEVTEAM
         brainstorm = self.mode is DebateMode.BRAINSTORM
 
         if speaker is Speaker.A:
+            if devteam:
+                if is_first:
+                    return (
+                        "请作为业务需求方 D，基于架构评测师 F 的技术基线，"
+                        "提出第一个可验收的业务应用需求："
+                        "明确需求描述、业务价值、验收标准（含用户故事/功能点/边界条件）。"
+                        "直接输出需求内容，不要复述本条指令。"
+                    )
+                return (
+                    "请作为业务需求方 D，基于架构评测师 F 对上一迭代的评估与指导，"
+                    "提出下一迭代的新需求或对既有需求做细化修订："
+                    "若 F 判定 needs_fix，先补充/澄清缺失的验收标准与边界条件；"
+                    "若 F 判定 accept，则提出新的业务应用需求（严禁重复已提出的需求）。"
+                    "直接输出需求内容，不要复述本条指令。"
+                )
             if brainstorm:
                 if is_first:
                     return (
@@ -469,6 +508,20 @@ class ConversationContext:
                 "直接输出内容，不要复述本条指令。"
             )
 
+        if devteam:
+            if is_first:
+                return (
+                    "请作为开发工程师 E，针对业务需求方 D 提出的第一个需求："
+                    "先给出简要技术方案（架构思路/技术选型），再输出可落地的代码实现，"
+                    "并说明如何验证它满足验收标准。"
+                    "直接输出设计与实现，不要复述本条指令。"
+                )
+            return (
+                "请作为开发工程师 E，针对业务需求方 D 的最新需求与架构评测师 F 的评估："
+                "若 F 判定 needs_fix，按 F 的指导修改代码（修复架构/性能/安全问题、补测试）；"
+                "若 F 判定 accept，为新需求设计并实现新功能（或演进既有模块），"
+                "保持架构一致、附验证方式。直接输出实现与修改说明，不要复述本条指令。"
+            )
         if brainstorm:
             if is_first:
                 return (

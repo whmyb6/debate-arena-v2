@@ -274,7 +274,12 @@ class Journal:
 
     def _init_transcript(self, config: SessionConfig) -> None:
         mode = config.mode
-        title = "头脑风暴记录" if mode is DebateMode.BRAINSTORM else "对话博弈记录"
+        if mode is DebateMode.DEVTEAM:
+            title = "多人开发团队迭代记录"
+        elif mode is DebateMode.BRAINSTORM:
+            title = "头脑风暴记录"
+        else:
+            title = "对话博弈记录"
         a_label = SpeakerRole.label(Speaker.A, mode)
         b_label = SpeakerRole.label(Speaker.B, mode)
         c_label = SpeakerRole.label(Speaker.C, mode)
@@ -400,7 +405,21 @@ class Journal:
         }
         self._append_event(event)
 
-        c_title = "引导者 C 阶段引导" if self.mode is DebateMode.BRAINSTORM else "评估方 C 监察"
+        if self.mode is DebateMode.DEVTEAM:
+            c_title = "架构评测师 F 工程评估"
+            reasons_title = "工程评估结论："
+            chain_title = "架构·性能·安全评估："
+            remind_title = "**指导 D 与 E：**"
+        elif self.mode is DebateMode.BRAINSTORM:
+            c_title = "引导者 C 阶段引导"
+            reasons_title = "纠偏/判定理由："
+            chain_title = "产出评估："
+            remind_title = "**引导双方：**"
+        else:
+            c_title = "评估方 C 监察"
+            reasons_title = "离题判定理由："
+            chain_title = "推理链评估："
+            remind_title = "**提醒双方：**"
         block = [
             "",
             f"### ⚖ {c_title}",
@@ -413,22 +432,19 @@ class Journal:
             block.append(f"> C 本次未能正常评估：{self._scrub(record.error)}")
             block.append("")
         if record.reasons:
-            reasons_title = "纠偏/判定理由：" if self.mode is DebateMode.BRAINSTORM else "离题判定理由："
             block.append(reasons_title)
             for r in record.reasons:
                 block.append(f"- {self._scrub(r)}")
             block.append("")
         if record.logic_conflicts:
-            block.append("逻辑一致性分析：")
+            block.append("逻辑/工程问题分析：")
             for c in record.logic_conflicts:
                 block.append(f"- ⚠ {self._scrub(c)}")
             block.append("")
         if record.chain_assessment:
-            chain_title = "产出评估：" if self.mode is DebateMode.BRAINSTORM else "推理链评估："
             block.append(f"{chain_title}{self._scrub(record.chain_assessment)}")
             block.append("")
         if record.reminder:
-            remind_title = "**引导双方：**" if self.mode is DebateMode.BRAINSTORM else "**提醒双方：**"
             block.append(f"{remind_title} {self._scrub(record.reminder)}")
             block.append("")
         if record.memory_updates:

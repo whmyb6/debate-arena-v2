@@ -159,8 +159,8 @@ def main() -> int:
     win._history_md.clear()
     win._append_message("B", 3, "B内容")
     b_html = win.transcript.toHtml()
-    check("A 消息蓝亮色", "#6fa8ff" in a_html, "A")
-    check("B 消息绿亮色", "#6fd08a" in b_html, "B")
+    check("A 消息蓝亮色", "#9cc8ff" in a_html, "A")
+    check("B 消息绿亮色", "#8fe0a8" in b_html, "B")
     win.judge_view.clear()
     win._history_md_c.clear()
     win._append_judge({"turn": 3, "verdict": "on_topic", "verdict_label": "未离题",

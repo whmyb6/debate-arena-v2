@@ -16,6 +16,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from context import ConversationContext
@@ -26,6 +28,17 @@ from stats import RunStats
 
 PASS = 0
 FAIL = 0
+
+
+@pytest.fixture
+def tmp(tmp_path: Path) -> Path:
+    """兼容 fixture：pytest 运行时映射到内置 tmp_path。
+
+    本文件既有 pytest 运行方式（函数签名带 tmp 参数），也有
+    `python tests/test_resume_restore.py` 直接运行方式（__main__
+    手工构造临时目录并传入）。定义此 fixture 使两种模式兼容。
+    """
+    return tmp_path
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:

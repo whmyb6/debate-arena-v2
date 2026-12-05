@@ -102,7 +102,18 @@ APP_NAME = "大模型对话博弈系统 v2"
 # 修复 GUI live_stats 原子写触发安全层删除拦截导致每2-4分钟rc=1退出循环  # 2026-12-03 bump
 # 结构性改写v2.8：博弈独立运行，管理器纯控制平面(建/删/监控)，移除看门狗与永久守护  # 2026-12-03 bump
 # v2.8 结构性改写：博弈系统独立运行，管理器降为纯控制平面(新建/删除/指标监控)；移除看门狗、心跳、永久守护自动重启  # 2026-12-03 bump
-VERSION = "2.8.0"
+# 开始/暂停合并单开关按钮；修复连接测试按钮无反应；子任务表新增失败列与行高可调  # 2026-12-04 bump
+# v2.10 新增「多人开发团队」模式：A=业务需求方D/B=开发工程师E/C=架构评测师F，
+#   三人 D→E→F 迭代轮回、永不停止——F 每轮从架构/性能/安全/测试验证评估现实现指
+#   导 D 提新需求与 E 改代码（devteam_accept_interval 门控）；开场发布技术基线；
+#   记忆/上下文/GUI/CLI(devteam)/管理器新建任务模式全部接入  # 2026-12-05 bump
+# 新增 tests/test_v2_devteam.py（35 断言 + pytest 4 项）  # 2026-12-05 bump
+# v2.11 模型名选择器：设置窗口模型名由文本框改为「可编辑下拉框 + 刷新模型」按钮——
+#   GET {base_url}/models 拉取接口下全部模型名（OpenAI 标准 / catalog 分组 /
+#   entries 兜底三格式解析、保序去重），下拉选择或手工输入均可；models_url
+#   规范化（/v1、/chat/completions、裸地址三形态）；刷新失败保留现有列表与
+#   当前值；新增 tests/test_model_selector.py（10 项）+ 修复离屏测试过期颜色断言  # 2026-12-05 bump
+VERSION = "2.11.0"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -132,12 +143,46 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 #   launch_independent 强制复位 logs/<会话目录> + _load_tasks 拒绝污染值 + manager 双击空壳回退  # 2026-12-03 bump
 # v1.2.2 双击任务直接显示子任务窗口（不再校验目录/断点存在性，无断点则由 v2 新建）；
 #   表格列宽可拖拽调整 + QSettings 持久化（重启保留）  # 2026-12-03 bump
-MANAGER_VERSION = "1.2.2"
+# 子任务表新增失败次数列（A/B/C 调用失败总数），行高可拖拽调整并持久化  # 2026-12-04 bump
+# v1.4 单 exe 一体化：管理器与博弈模块打包进同一个 exe（entry.py 角色分派）。
+#   - 无参数启动 = 管理器；--role game + LLMA_TASK_ARGS 环境变量 = 博弈子任务
+#   - PyInstaller onefile bootloader 传 ≥3 命令行参数会静默失败 → 业务参数
+#     改走环境变量 LLMA_TASK_ARGS（JSON），命令行只留 --role game（2 参数）
+#   - 子任务拉起 = sys.executable 自身复用，不再依赖独立「博弈系统.exe」
+#   - gui.apply_cli_config 修复 DebateMode 局部作用域 UnboundLocalError
+#   - _spawn_process 支持 env 透传 + WinError5 降级（去 BREAKAWAY）重试  # 2026-12-04 bump
+# v1.4.1 发布前回归闭环（2026-12-04）：
+#   - tools/verify_single_exe.py 一键验收单 exe 全链路（管理器窗口/双实例互斥/
+#     game+env 传参/博弈多开/control 拉起子任务/窗口图标 AHash 一致性，7 项）
+#   - 修复 tests/test_resume_restore.py 未注册 fixture `tmp`（pytest 收集失败），
+#     断点恢复路径回归保护恢复（6/6 通过）；任务拉起不再依赖子进程 __file__ 目录  # 2026-12-04 bump
+MANAGER_VERSION = "1.4.1"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )
 #: tasks.json 持久化格式版本（数据结构变化时 +1；不兼容变更才需要迁移）
 TASKS_SCHEMA_VERSION = 1
+
+
+def get_data_root() -> "Path":
+    """返回运行时的「数据根目录」。
+
+    规则（exe 打包适配）：
+    - 源码/venv 模式（sys.frozen=False）：数据根 = 代码目录（__file__ 的父目录）；
+    - PyInstaller 打包模式（sys.frozen=True）：数据根 = **exe 所在目录**，
+      而不是临时解压目录（_MEIxxxx）。这保证 runner_logs/tasks.json/日志/
+      任务断点都落在 exe 旁边，用户能直接看到与管理，且 exe 可整体搬移。
+
+    调用方（task_runner / manager_gui / gui 的资源与数据定位）统一走此函数，
+    不要直接使用 __file__ 定位运行数据。
+    """
+    from pathlib import Path
+    import sys as _sys
+    if getattr(_sys, "frozen", False):
+        # 打包模式：exe 所在目录（sys.executable 是 exe 绝对路径）
+        return Path(_sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
 
 
 def manager_version_string() -> str:
@@ -206,4 +251,5 @@ __all__ = [
     "manager_version_string",
     "manager_full_title",
     "bump_manager",
+    "get_data_root",
 ]

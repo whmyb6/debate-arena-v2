@@ -29,7 +29,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
-from models import Speaker, Turn
+from models import DebateMode, Speaker, Turn
 
 
 # --------------------------------------------------------------------------
@@ -128,9 +128,11 @@ class LongMemory:
         "进行", "通过", "根据", "按照", "作为", "成为", "存在", "属于",
     }
 
-    def __init__(self, topic: str = "") -> None:
+    def __init__(self, topic: str = "", *, mode: DebateMode | None = None) -> None:
         self._lock = threading.RLock()
         self.topic = topic or ""
+        #: 运行模式（dev-team 时 C 的措辞用"架构评测师F指导"；None=旧版语义）
+        self._mode: DebateMode | None = mode
         self._topic_keys: list[str] = self._extract_topic_keys(self.topic)
         # speaker -> topic_key -> ArgumentEntry
         self._arguments: dict[str, dict[str, ArgumentEntry]] = defaultdict(dict)
@@ -143,6 +145,20 @@ class LongMemory:
         # C 最近一次提醒（注入 A/B 上下文的"监查手记"）
         self._last_reminder: str = ""
         self._last_reminder_turn: int = 0
+
+    def set_mode(self, mode: DebateMode | None) -> None:
+        """设置运行模式（影响 C 角色的措辞，如 dev-team 下为 F 架构师）。"""
+        with self._lock:
+            self._mode = mode
+
+    def _c_role_label(self) -> str:
+        """按模式返回第三方监督者措辞（dev-team=架构评测师F，brainstorm=引导者C）。"""
+        mode = self._mode
+        if mode is DebateMode.DEVTEAM:
+            return "架构评测师F"
+        if mode is DebateMode.BRAINSTORM:
+            return "引导者C"
+        return "评估方C"
 
     # -- 主题键 ------------------------------------------------------------
 
@@ -402,7 +418,7 @@ class LongMemory:
             # 1) 论点回溯（最高优先级考虑截断但不丢弃：按热度取前 N 条）
             args = self.get_arguments(speaker.value)
             if args:
-                arg_lines = [f"【{speaker.label}{speaker.value}的长期论点回溯】"]
+                arg_lines = [f"【{speaker.label}{speaker.value}的长期产出回溯】"]
                 for a in args[:14]:
                     arg_lines.append(
                         f"- 主题'{a.topic_key}'（第{a.first_turn}轮起的立场）："
@@ -421,7 +437,7 @@ class LongMemory:
             # 3) 历史逻辑冲突 —— 限量
             cerr = self.get_conflicts(4)
             if cerr:
-                conf_lines = ["【评估方C指出的历史逻辑问题（避免重犯）】"]
+                conf_lines = [f"【{self._c_role_label()}指出的历史工程/逻辑问题（避免重犯）】"]
                 for c in cerr:
                     conf_lines.append(f"- 第{c.turn}轮 {c.speaker}：{c.description[:60]}")
                 parts.append("\n".join(conf_lines))
@@ -430,7 +446,7 @@ class LongMemory:
             reminder = ""
             if self._last_reminder:
                 reminder = (
-                    f"【评估方C监查提醒（第{self._last_reminder_turn}轮）】"
+                    f"【{self._c_role_label()}监查提醒（第{self._last_reminder_turn}轮）】"
                     f"{self._last_reminder}"
                 )
 

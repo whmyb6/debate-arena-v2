@@ -50,6 +50,35 @@ def _build_system_prompt(speaker_c: SpeakerConfig, topic: str, mode=DebateMode.D
     - 头脑风暴模式：引导者 —— 出题、纠偏、总结阶段成果、引导下一步。
     """
     base = (speaker_c.system_prompt or "").strip()
+    if mode is DebateMode.DEVTEAM:
+        core = (
+            "你是多人开发团队系统的「架构评测师 F」。你不写业务需求、不直接实现代码，"
+            "而是从工程全局把关并持续指导：\n"
+            "1. 架构评估：需求方 D 提出的需求是否清晰可验收、是否与既有规格演进一致、"
+            "是否有架构冲突（可维护性/扩展性/耦合度）；\n"
+            "2. 性能评估：开发工程师 E 的实现是否存在性能隐患（复杂度/资源/延迟/并发），"
+            "给出量化改进建议；\n"
+            "3. 安全评估：实现是否存在安全风险（输入校验/注入/越权/敏感信息/依赖风险），"
+            "给出修复建议；\n"
+            "4. 测试验证：判断实现是否满足 D 的验收标准，指出缺失的测试用例/边界条件；\n"
+            "5. 指导闭环：给出「给 D 的下一轮新需求/需求细化建议」与「给 E 的代码修改指导」，"
+            "让三人迭代持续演进、永不停止。\n\n"
+            f"【当前业务需求规格】{getattr(speaker_c, 'requirements_spec', '') or ''}\n\n"
+            f"【项目主题】{topic.strip()}\n\n"
+            "输出要求：只输出一个 JSON 对象（不要任何解释文字），字段如下：\n"
+            "{\n"
+            '  "verdict": "accept|needs_fix|needs_req",\n'
+            '  "reasons": ["评估结论（架构/实现是否达标的关键证据，可空）"],\n'
+            '  "logic_conflicts": [{"speaker":"D|E","desc":"具体工程问题（架构短板/性能隐患/安全风险）","severity":"low|medium|high"}],\n'
+            '  "chain_assessment": "对最新一轮需求与实现整体的工程评估（150字内）",\n'
+            '  "reminder": "给 D、E 两方的指导语（100字内：D 下一步应提什么新需求/细化什么，E 应改哪里/加什么测试）",\n'
+            '  "new_arguments": [{"speaker":"D","claim":"建议 D 下一轮提出的新需求或需求修订","topic_key":"需求项"}],\n'
+            '  "new_consensus": ["已确认的设计/架构决策（可空）"],\n'
+            '  "topic_keys": ["你认为新增的重要工程/业务关键词"]\n'
+            "}\n"
+        )
+        return f"{base}\n\n{core}".strip() if base else core
+
     if mode is DebateMode.BRAINSTORM:
         core = (
             "你是三方头脑风暴系统中的「引导者 C」。你不直接参与发散，而是主持整场风暴：\n"
@@ -102,7 +131,13 @@ def _build_system_prompt(speaker_c: SpeakerConfig, topic: str, mode=DebateMode.D
 def _build_user_prompt(memory_view: str, recent: list[dict[str, Any]], mode=DebateMode.DEBATE) -> str:
     """构造 C 的评估请求正文（按模式措辞）。"""
     lines: list[str] = []
-    if mode is DebateMode.BRAINSTORM:
+    if mode is DebateMode.DEVTEAM:
+        lines.append(
+            "请评估以下多人开发团队的迭代产出：D 业务需求方提的需求是否清晰可验收、"
+            "E 开发工程师的实现是否满足需求，并给出架构/性能/安全/测试验证结论，"
+            "以及给 D 的下一迭代需求建议与给 E 的代码修改指导。"
+        )
+    elif mode is DebateMode.BRAINSTORM:
         lines.append("请评估以下头脑风暴内容：是否跑题/重复、是否存在前后矛盾，"
                      "并总结产出、给双方下一步引导。")
     else:
@@ -270,6 +305,87 @@ class Judicator:
         on_record(record, messages, result)
         return record
 
+    # -- 多人开发团队开场：F 发布技术基线 ----------------------------------
+
+    def kickoff_devteam(self, *, turn_index: int = 0, on_record=None) -> JudgeRecord:
+        """dev-team 开场：架构评测师 F 先发布初始技术基线与首轮开发目标。
+
+        语义与 brainstorm 的 kickoff 对应——F 不写需求也不写代码，而是先
+        确立工程基线（架构约束/验收框架/安全底线），引导 D 提出第一个需求。
+        """
+        cfg = self.config
+        sys_prompt = _build_system_prompt(cfg.speaker_c, cfg.topic, cfg.mode)
+        user_prompt = (
+            "这是本次多人开发团队的第一轮。请作为架构评测师 F 开场：\n"
+            f"围绕业务主题「{cfg.topic}」，请：\n"
+            "1. 发布初始技术基线：给出建议的架构约束、验收框架、性能与安全底线"
+            "（reasons 字段逐条列出，每条含一项基线或验收原则）；\n"
+            "2. 给出首轮开发路线图：建议 D 业务需求方先提出哪类需求、E 开发工程师"
+            "从哪个模块开始落地（chain_assessment）；\n"
+            "3. 给 D、E 一段 120 字内的开场指导语（reminder），要求 D 据此提出第一个"
+            "可验收的业务需求。\n"
+            "其余字段（logic_conflicts/new_arguments/new_consensus/topic_keys）可按需填空。\n"
+            "请严格按系统提示的 JSON 格式输出。"
+        )
+        messages = [
+            ChatMessage(role="system", content=sys_prompt),
+            ChatMessage(role="user", content=user_prompt),
+        ]
+        result = self._call_c(messages, on_log=self.on_log)
+        payload = self._extract_json(result.text) if result.ok and result.text else None
+
+        if payload is None:
+            record = JudgeRecord(
+                turn=turn_index,
+                verdict=DriftVerdict.ON_TOPIC.value,
+                status="ok" if result.ok else "error",
+                error="" if result.ok else (result.error or "技术基线调用失败"),
+                reasons=["技术基线未能结构化输出，已使用降级文本"],
+                chain_assessment=(
+                    "建议 D 先提出可量化的最小业务需求，E 优先保证功能正确与可测试性，"
+                    "F 再从架构/性能/安全逐轮把关。"
+                ),
+                reminder=(
+                    f"【开场任务】围绕「{cfg.topic}」：D 提出第一个具体可验收的业务需求"
+                    "（含验收标准），E 给出对应设计并实现，F 首轮以架构基线评估。"
+                ),
+                memory_updates=["已建立开发团队技术基线（降级文本）"],
+            )
+            self.memory.set_reminder(record.reminder, 0)
+            on_record = on_record or (lambda *a, **k: None)
+            on_record(record, messages, result)
+            return record
+
+        reasons = _as_str_list(payload.get("reasons"))
+        chain = str(payload.get("chain_assessment") or "").strip()
+        reminder = str(payload.get("reminder") or "").strip()
+        if not reminder:
+            reminder = (
+                f"请围绕「{cfg.topic}」开始开发迭代："
+                "D 先提出第一个具体可验收的需求并明确验收标准，E 给出设计与实现。"
+            )
+
+        keys = payload.get("topic_keys", [])
+        if isinstance(keys, list):
+            self.memory.register_topic_keys([str(k) for k in keys if str(k).strip()])
+        self.memory.set_reminder(reminder, 0)
+
+        record = JudgeRecord(
+            turn=turn_index,
+            verdict=DriftVerdict.ON_TOPIC.value,
+            reasons=reasons,
+            chain_assessment=chain,
+            reminder=reminder,
+            memory_updates=[f"技术基线已发布：{reminder[:60]}"
+                            + (f"（{len(reasons)} 条基线/验收原则）" if reasons else "")],
+            status="ok",
+        )
+        if isinstance(payload, dict):
+            record._parse_payload = payload  # type: ignore[attr-defined]
+        on_record = on_record or (lambda *a, **k: None)
+        on_record(record, messages, result)
+        return record
+
     # -- 调用 --------------------------------------------------------------
 
     def _call_c(
@@ -301,7 +417,16 @@ class Judicator:
 
         try:
             verdict_raw = str(payload.get("verdict", "on_topic")).strip().lower()
-            if verdict_raw in {"drifting", "severely_off", "on_topic"}:
+            if self.config.is_devteam:
+                # dev-team：F 的判定语汇（accept/needs_fix/needs_req），
+                # 存入 JudgeRecord.verdict 供界面/日志展示（不参与离题回锚）
+                if verdict_raw in {"accept", "needs_fix", "needs_req"}:
+                    verdict = verdict_raw
+                elif verdict_raw in {"drifting", "severely_off", "on_topic"}:
+                    verdict = verdict_raw
+                else:
+                    verdict = "needs_fix"
+            elif verdict_raw in {"drifting", "severely_off", "on_topic"}:
                 verdict = verdict_raw
             else:
                 verdict = DriftVerdict.ON_TOPIC.value

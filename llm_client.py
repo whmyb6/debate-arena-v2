@@ -712,6 +712,80 @@ class LlmClient:
             request_body=body,
         )
 
+    # -- 模型目录拉取 ------------------------------------------------------
+
+    def list_models(self, timeout: float = 20.0) -> tuple[bool, list[str], str]:
+        """拉取该接口地址下可用的全部模型名。
+
+        优先走 OpenAI 标准 `GET {base_url}/models`（返回 data[].id），
+        部分网关（如本地签名代理 8788）还提供 /v1/models/catalog 的
+        provider 分组格式，一并解析并去重。解析失败但 HTTP 连通时，
+        返回 (False, [], 错误说明)，便于界面提示用户。
+
+        返回 (ok, model_ids, error)。
+        """
+        url = self.config.models_url
+        if not url:
+            return False, [], "未配置接口地址（base_url）"
+        eff_timeout = float(timeout or self.config.timeout or 20.0)
+        started = time.time()
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = self._read_http_error(exc)
+            return False, [], f"HTTP {exc.code}: {detail}"
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+            return False, [], f"连接失败: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            return False, [], f"未知错误: {exc}"
+
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            return False, [], f"响应不是合法 JSON: {exc}"
+
+        ids: list[str] = []
+        # 1) OpenAI 标准格式：{"data": [{"id": ...}, ...]}
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if isinstance(data, list):
+            for item in data:
+                mid = (item or {}).get("id")
+                if isinstance(mid, str) and mid.strip():
+                    ids.append(mid.strip())
+        # 2) catalog 分组格式：{"groups": [{"models": [{"id"/"full_id"}]}]}
+        groups = raw.get("groups") if isinstance(raw, dict) else None
+        if isinstance(groups, list):
+            for grp in groups:
+                models = (grp or {}).get("models")
+                if not isinstance(models, list):
+                    continue
+                for m in models:
+                    mid = (m or {}).get("full_id") or (m or {}).get("id")
+                    if isinstance(mid, str) and mid.strip():
+                        ids.append(mid.strip())
+        # 3) 兜底：顶层 id / entries
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if isinstance(entries, list):
+            for e in entries:
+                mid = (e or {}).get("id")
+                if isinstance(mid, str) and mid.strip():
+                    ids.append(mid.strip())
+        elif isinstance(raw, dict) and isinstance(raw.get("id"), str) and raw.get("id"):
+            ids.append(raw["id"].strip())
+
+        # 去重（保序）
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for mid in ids:
+            if mid not in seen:
+                seen.add(mid)
+                uniq.append(mid)
+        if not uniq:
+            return False, [], "接口响应中未解析到任何模型（请联系管理员确认 /v1/models 返回格式）"
+        return True, uniq, ""
+
     # -- 连接测试 ----------------------------------------------------------
 
     def test_connection(self, timeout: float = 20.0) -> LlmResult:
