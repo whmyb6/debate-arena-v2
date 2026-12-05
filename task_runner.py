@@ -34,6 +34,12 @@ RUNNER_LOG_DIR = PROJECT_DIR / "runner_logs"
 TASKS_FILE = RUNNER_LOG_DIR / "tasks.json"
 STALE_AFTER_SECONDS = 20 * 60   # adopted 任务 events.jsonl 超过该时长未写新事件视为停滞
 
+# 永久守护重启熔断参数（v2.11.1）
+# 进程退出后自动重启续跑，但「短时间内连续快速崩溃」说明配置/环境有硬伤，
+# 无限重启只会烧轮次与 Token。窗口内连续退出超过阈值即熔断为 error 停手。
+RESTART_WINDOW_SEC = 60           # 熔断观察窗口（秒）
+RESTART_MAX_WITHIN_WINDOW = 5     # 窗口内允许的最大连续退出次数（含首次）
+
 # 外部控制通道：任何外部进程（含 AI 助手）只需写入该文件即可让管理器代为
 # 拉起/停止博弈子进程。关键设计：真正 spawn 的是管理器（桌面侧父链），因此
 # 子任务进程能独立存活，不随「写入方」的会话退出而消失。
@@ -106,6 +112,10 @@ class TaskState:
     fail_count: int = 0          # A/B/C 调用失败总数（来自 live_stats 的 a/b/c_failures）
     error: str | None = None
     manual_start: bool = False   # 由 start_task() 手动排队（本次拉起的通行证）
+    #: 删除标记：置位后永久守护不会重启（删除过程中避免「删了又拉起」竞态）
+    _deleting: bool = field(default=False, repr=False, compare=False)
+    #: 熔断观察窗口起点（_finalize_task 重启判定用，不落盘）
+    _restart_window_start: float = field(default=0.0, repr=False, compare=False)
     # 事件流增量聚合缓存：_last_ev_tail_off 记录已聚合到的文件字节偏移，
     # 每次只读新增部分，避免全量扫描大文件（主会话 events 已达数十万行）。
     _ev_tail_off: int = field(default=0, repr=False, compare=False)
@@ -157,8 +167,7 @@ class TaskRunner:
         runner.start()                     # 启动调度线程（后台守护）
         runner.adopt_existing()            # （可选）把正在运行的 v2 主会话纳管进来
         task = runner.add_task(name, topic, mode, max_turns)
-        runner.stop_task(task_id)          # 优雅停止（保留任务）
-        runner.remove_task(task_id)        # 停止并移除（删除任务）
+        runner.remove_task(task_id)        # 删除任务（终止进程 + 连带清理数据）
         runner.snapshot() -> list[dict]    # 实时状态（供 UI 刷新）
     退出：
         runner.shutdown()                  # 停止所有受管子任务
@@ -249,10 +258,23 @@ class TaskRunner:
                     st.turns = int(d.get("turns", 0) or 0)
                     st.total_tokens = int(d.get("total_tokens", 0) or 0)
                     st.fail_count = int(d.get("fail_count", 0) or 0)
-                    # 结构性改写：不再自动恢复/自动续跑。上次为 running 的任务
-                    # 重启后先置 stopped；真实进程是否仍在运行由 reconcile_running()
-                    # 扫描确认（独立运行的博弈进程会被重新纳管为 running）。
-                    if st.status == "running":
+                    # v2.12 永久守护跨重启恢复：permanent 且无限轮的任务，
+                    # 管理器重启后自动接续守护（置 manual_start，由调度器拉起）。
+                    # 上次 running 的任务若真实进程仍在运行，由 reconcile_running()
+                    # 扫描重新识别为 running（不重复拉起，幂等）；已消亡的则经
+                    # _finalize_task/_queue_restart 接续。非 permanent / 有限轮任务
+                    # 维持旧语义（stopped，需手动启动）。
+                    if st.spec.permanent and st.spec.max_turns == 0 \
+                            and st.spec.managed_by in ("gui", "runner", "resumable"):
+                        st.manual_start = True
+                        if st.status in ("running", "waiting", "stopped"):
+                            st.status = "waiting"   # 由调度器重新拉起
+                            st.pid = None
+                            st.proc = None
+                    elif st.status == "running":
+                        # 结构性改写：不再自动恢复/自动续跑。上次为 running 的
+                        # 非永久任务重启后先置 stopped；真实进程是否仍在运行由
+                        # reconcile_running() 扫描确认（会重新纳管为 running）。
                         st.status = "stopped"
                         st.pid = None
                         st.proc = None
@@ -317,7 +339,7 @@ class TaskRunner:
     def add_task(self, name: str, topic: str, mode: str = "brainstorm",
                  max_turns: int = 0, *, managed_by: str = "runner",
                  permanent: bool = True) -> TaskSpec:
-        task_id = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{len(self._states) + 1:02d}"
+        task_id = self._unique_task_id()
         spec = TaskSpec(task_id=task_id, name=name, topic=topic, mode=mode,
                         max_turns=max_turns, managed_by=managed_by,
                         permanent=permanent)
@@ -327,6 +349,29 @@ class TaskRunner:
             self._save_tasks()
         self._logger.info("新增子任务 %s: %s（managed_by=%s）", task_id, name, managed_by)
         return spec
+
+    def _unique_task_id(self) -> str:
+        """生成全局唯一的任务 id（时间戳 + 递增序号，删除后不撞号）。
+
+        旧实现用 len(self._states)+1 作为序号，删除任务后新任务可能与
+        历史已删除任务的 id 撞号（同一秒内重复创建/删除时必现）。
+        新实现维护模块级单调计数器 _task_seq：每生成一个 id 自增一次，
+        跨秒/跨删除都保证唯一（序号随生成次数单调递增，不因删除回退）。
+        """
+        with self._lock:
+            type(self)._task_seq = getattr(type(self), "_task_seq", 0) + 1
+            seq = type(self)._task_seq
+            now = datetime.now().strftime("%Y%m%d%H%M%S")
+            cand = f"{now}_{seq:02d}"
+            # 防御：若同秒撞号（计数器被并发重置/极端情形），递增加一秒
+            used: set[str] = set(self._states.keys())
+            guard = 0
+            while cand in used and guard < 10:
+                seq += 1
+                type(self)._task_seq = seq
+                cand = f"{now}_{seq:02d}"
+                guard += 1
+            return cand
 
     def resume_task(self, session_dir: str | Path, *, max_turns: int = 0) -> TaskSpec | None:
         """把一个已落盘的会话目录注册为「断点恢复任务」。
@@ -445,22 +490,70 @@ class TaskRunner:
         return None
 
     def stop_task(self, task_id: str, *, force: bool = False, remove: bool = False) -> bool:
-        """公开停止接口：优雅停止（force=True 强杀）。remove=True 停止后移除。"""
+        """公开停止接口。
+
+        v2.11.1 语义变更：**子任务不允许「只停止不删除」**（用户要求）。
+        - remove=False（纯停止）：返回 False 并记录警告——任务只能被删除，
+          除非任务本身不是 permanent（临时任务仍可停）；
+        - remove=True（删除）：先置 _deleting 防永久守护复活，再终止进程树，
+          然后移除记录并**连带清理**该任务的全部数据（日志/会话/配置）。
+        """
         with self._lock:
             st = self._states.get(task_id)
             if st is None:
                 return False
-            ok = self._stop_task_locked(st, force=force)
+            if not remove and st.spec.permanent:
+                # 永久任务不允许单独停止（删除是唯一终止途径）
+                self._logger.warning(
+                    "拒绝停止永久子任务 %s（%s）：子任务仅支持删除，不支持停止",
+                    task_id, st.spec.name)
+                return False
             if remove:
+                st._deleting = True      # 防永久守护把刚杀的任务又拉起
+            ok = self._stop_task_locked(st, force=force or remove)
+            if remove:
+                st.status = "stopped"
                 del self._states[task_id]
                 self._save_tasks()
-                self._logger.info("移除子任务 %s", task_id)
+                self._cleanup_task_data(st)
+                self._logger.info("已删除子任务 %s（%s），数据已清理",
+                                  task_id, st.spec.name)
             else:
                 self._save_tasks()
             return ok
 
     def remove_task(self, task_id: str, *, force: bool = False) -> bool:
         return self.stop_task(task_id, force=force, remove=True)
+
+    def _cleanup_task_data(self, st: TaskState) -> None:
+        """删除任务后连带清理该任务的全部运行数据。
+
+        覆盖：runner_logs/<task_id>/（日志根 + stdout.log + 会话断点）、
+        legacy/resumable 指向的 logs/<会话>/（断点状态——删除任务即放弃续跑，
+        连同断点一并清除，避免留下孤儿断点被误恢复）。采用回收站式删除
+        （改名加 .deleted 标记，稍后由下次清理统一物理删除），避免正在被
+        打开的会话窗口写入导致 PermissionError；真实数据仍会物理删除。
+        """
+        targets = [st.log_dir] if st.log_dir else []
+        # 兜底：runner 任务的日志根目录（log_dir 可能未赋值）
+        if st.spec.task_id and not any(t and Path(t).name == st.spec.task_id for t in targets if t):
+            targets.append(self._base_dir / "runner_logs" / st.spec.task_id)
+        import shutil
+        for t in targets:
+            if not t:
+                continue
+            p = Path(t)
+            if not p.exists():
+                continue
+            try:
+                # 并发写入（子进程窗口可能仍在写）→ 改名 + 延迟物理删除
+                marked = p.with_name(p.name + ".deleted-{}".format(
+                    datetime.now().strftime("%Y%m%d%H%M%S")))
+                p.rename(marked)
+                shutil.rmtree(marked, ignore_errors=True)
+                self._logger.info("已清理任务数据 %s", p)
+            except Exception as e:  # noqa: BLE001
+                self._logger.warning("清理任务数据 %s 失败（稍后重试）: %s", p, e)
 
     def _stop_task_locked(self, st: TaskState, *, force: bool = False) -> bool:
         """按角色停止：adopted / 独立拉起(proc=None 有 pid) -> pid 进程树终止；否则 Popen。"""
@@ -1090,15 +1183,14 @@ class TaskRunner:
                         else:
                             result["detail"] = "launch_independent 返回失败"
                     elif sub_action == "stop":
-                        if self._states.get(task_id) is None:
+                        # v2.11.1：子任务取消「只停止不删除」——stop 一律拒绝，
+                        # 终止任务的唯一途径是删除（remove_task，连带清理数据）。
+                        st = self._states.get(task_id)
+                        if st is None:
                             result["detail"] = f"任务不存在: {task_id}"
-                        elif self.stop_task(task_id):
-                            result.update(ok=True, detail="已请求停止")
-                        elif self._states.get(task_id, None) and \
-                                self._states[task_id].status == "stopped":
-                            result.update(ok=True, detail="任务已处于 stopped")
                         else:
-                            result["detail"] = "stop_task 返回失败"
+                            result["detail"] = ("子任务不支持停止；如需终止请删除任务"
+                                                "（remove_task，连带清理数据）")
                     else:
                         result["detail"] = f"未知动作: {sub_action}"
                 except Exception as e:  # noqa: BLE001
@@ -1181,12 +1273,17 @@ class TaskRunner:
                             pass
                 if sess_alive:
                     continue  # 会话仍在写入，任务进行中
-                # 进程树已亡 + 会话停滞 → 任务结束（独立运行，不自动重启）
+                # 进程树已亡 + 会话停滞 → 任务结束。永久守护任务自动重启续跑
+                # （gui 窗口崩溃/被关后由管理器重新拉起，保持「永不停止」语义）。
                 st.status = "stopped"
                 st.finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 st.proc = None
                 st.pid = None
                 self._running_count = max(0, self._running_count - 1)
+                if st.spec.permanent and st.spec.max_turns == 0 \
+                        and not getattr(st, "_deleting", False):
+                    self._queue_restart(st, reason="进程已退出（会话停滞）")
+                    continue
                 self._logger.info("任务 %s 进程已退出，置 stopped（独立运行不自动重启）",
                                   st.spec.task_id)
                 self._save_tasks()
@@ -1209,13 +1306,14 @@ class TaskRunner:
                 self._finalize_task(st, rc)
 
     def launch_independent(self, task_id: str) -> bool:
-        """登记后独立拉起一个博弈进程（不托管生命周期、不受并发队列约束）。
+        """登记后独立拉起一个博弈进程（脱离 Popen 托管，受并发闸约束）。
 
-        与 start_task（排队、Popen 托管、受并发闸约束）的区别：
-        - 拉起成功后立即脱离托管：st.proc = None，只保留 pid 供监控/停止；
-        - 不占用 _running_count 排队额度（每个任务独立拉起，互不排队）；
-        - 博弈进程独立运行：管理器退出不影响它，崩溃不自动重启。
-        返回 True=拉起成功；False=失败（st.status 已置 error）。
+        与 start_task（排队、Popen 托管）的区别：
+        - 拉起成功后立即脱离托管：st.proc = None，只保留 pid 供监控；
+        - 受 _running_count 并发闸约束（v2.11.1 对齐）：超过 max_concurrent
+          时返回 False 并置 waiting 排队——避免「最大并发」形同虚设；
+        - 博弈进程独立运行：管理器退出不影响它。
+        返回 True=拉起成功；False=失败/并发闸满（st.status 置 error 或 waiting）。
         """
         with self._lock:
             st = self._states.get(task_id)
@@ -1223,6 +1321,16 @@ class TaskRunner:
                 return False
             if st.status == "running" and st.pid and self._pid_alive_batch([int(st.pid)]):
                 return True  # 已在运行，幂等
+            if self._running_count >= self.max_concurrent:
+                # 并发闸已满：排队等待（不占槽），由 _run_pending 后续拉起
+                st.status = "waiting"
+                st.manual_start = True
+                st.error = None
+                self._save_tasks()
+                self._logger.info(
+                    "任务 %s 并发闸已满（%d/%d），排队等待拉起",
+                    task_id, self._running_count, self.max_concurrent)
+                return False
             st.status = "running"
             st.manual_start = False
             st.error = None
@@ -1422,11 +1530,53 @@ class TaskRunner:
             st.proc = None
             st.pid = None
             self._running_count = max(0, self._running_count - 1)
-            # 结构性改写：已移除永久守护。博弈系统独立运行，进程退出即任务
-            # 结束（stopped/finished/error），不自动重启；需要继续时由用户在
-            # 管理器手动「启动」（launch_independent）。
+            # 永久守护（v2.11.1 恢复）：permanent 且「无限轮」任务进程退出后
+            # 自动重启续跑。熔断保护：窗口内连续快速崩溃超过阈值即停手。
+            # 有限轮次任务（max_turns>0）跑完即 finished，不自动重启（避免
+            # 用满 max_turns 后无限重跑烧 Token）。
+            if st.spec.permanent and st.spec.max_turns == 0 \
+                    and not getattr(st, "_deleting", False) \
+                    and st.spec.managed_by in ("gui", "runner", "resumable"):
+                self._queue_restart(st, reason=f"退出 rc={rc}")
+                return
             self._save_tasks()
         self._logger.info("任务 %s 结束 rc=%s status=%s", st.spec.task_id, rc, st.status)
+
+    def _queue_restart(self, st: TaskState, *, reason: str) -> None:
+        """把已退出的永久任务排队重启（带熔断保护）。
+
+        可在持锁（RLock 可重入）或未持锁时调用。判定逻辑：
+        - 记录每次退出的时间戳到 restart_count（连续退出计数）；
+        - 若与上次退出间隔 < RESTART_WINDOW_SEC：计数 +1，超过阈值熔断为 error；
+        - 若间隔 ≥ 窗口：重置计数为 1（长期稳定运行后的偶发退出不累计）。
+        """
+        with self._lock:
+            now = time.time()
+            last = getattr(st, "_restart_window_start", 0.0) or 0.0
+            if last == 0.0 or (now - last) > RESTART_WINDOW_SEC:
+                # 首次 / 距上次退出已超过窗口：重新开窗
+                st._restart_window_start = now
+                st.restart_count = 1
+            else:
+                st._restart_window_start = last
+                st.restart_count = getattr(st, "restart_count", 0) + 1
+            if st.restart_count > RESTART_MAX_WITHIN_WINDOW:
+                st.status = "error"
+                st.error = f"连续崩溃 {st.restart_count} 次（{RESTART_WINDOW_SEC}s 内），已熔断暂停重启"
+                self._save_tasks()
+                self._logger.warning(
+                    "任务 %s %s 后 %ds 内连续退出 %d 次，熔断为 error（需手动启动）",
+                    st.spec.task_id, reason, RESTART_WINDOW_SEC, st.restart_count)
+                return
+            # 正常重启：置 waiting + manual_start，调度器会拉起
+            st.status = "waiting"
+            st.manual_start = True
+            st.error = None
+            self._save_tasks()
+            self._wake.set()
+            self._logger.info(
+                "任务 %s %s → 永久守护自动重启（第 %d 次）",
+                st.spec.task_id, reason, st.restart_count)
 
     def _refresh_stats(self, st: TaskState, tail: str) -> None:
         self._refresh_stats_from_state_file(st)

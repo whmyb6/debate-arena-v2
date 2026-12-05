@@ -113,7 +113,18 @@ APP_NAME = "大模型对话博弈系统 v2"
 #   entries 兜底三格式解析、保序去重），下拉选择或手工输入均可；models_url
 #   规范化（/v1、/chat/completions、裸地址三形态）；刷新失败保留现有列表与
 #   当前值；新增 tests/test_model_selector.py（10 项）+ 修复离屏测试过期颜色断言  # 2026-12-05 bump
-VERSION = "2.11.0"
+# v2.12 子任务管理机制增强（用户需求：永不停止 + 删除即清理）：
+#   · 永久守护重启：无限轮 permanent 子任务进程退出后自动重启续跑（原 v2.8 移除，
+#     本次要求恢复），带熔断保护（60s 内连续崩溃 >5 次转 error 停手）；
+#   · 取消「只停止」：永久子任务 stop_task 被拒，唯一终止途径=删除任务；
+#     控制通道 stop/stop_all 也拒绝并提示改为删除；
+#   · 删除连带清理：remove_task 强杀进程树后删除 runner_logs/<task_id>/
+#     与 legacy/resumable 断点目录（回收站式改名+及时物理删除）；
+#   · task_id 唯一化：单调计数器替代 len+1，删除后重建不撞号；
+#   · 并发闸对齐：launch_independent 同样受 max_concurrent 约束（超限排队），
+#     「最大并发」旋钮不再形同虚设；GUI 移除「停止选中」按钮；
+#   · 新增 tests/test_task_manager_enhance.py（8 项）  # 2026-12-05 bump
+VERSION = "2.12.0"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -156,7 +167,13 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 #     game+env 传参/博弈多开/control 拉起子任务/窗口图标 AHash 一致性，7 项）
 #   - 修复 tests/test_resume_restore.py 未注册 fixture `tmp`（pytest 收集失败），
 #     断点恢复路径回归保护恢复（6/6 通过）；任务拉起不再依赖子进程 __file__ 目录  # 2026-12-04 bump
-MANAGER_VERSION = "1.4.1"
+# v1.5 子任务管理机制增强（2026-12-05）：
+#   - 永久守护重启：无限轮 permanent 子任务退出自动续跑 + 熔断保护；
+#   - 取消「只停止」：仅删除任务才终止（control stop 拒绝）；
+#   - 删除连带清理数据（runner_logs / 断点目录）；
+#   - task_id 唯一化 + 并发闸对齐（launch_independent 受 max_concurrent 约束）；
+#   - GUI 移除「停止选中」按钮  # 2026-12-05 bump
+MANAGER_VERSION = "1.5.0"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )

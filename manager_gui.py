@@ -443,8 +443,6 @@ class ManagerWindow(QMainWindow):
         self.btn_add.clicked.connect(self._on_add)
         self.btn_start = QPushButton("▶ 启动选中")
         self.btn_start.clicked.connect(self._on_start)
-        self.btn_stop = QPushButton("停止选中")
-        self.btn_stop.clicked.connect(self._on_stop)
         self.btn_delete = QPushButton("删除选中")
         self.btn_delete.setObjectName("danger")
         self.btn_delete.clicked.connect(self._on_delete)
@@ -452,10 +450,9 @@ class ManagerWindow(QMainWindow):
         self.btn_refresh.clicked.connect(self._refresh)
         bottom.addWidget(self.btn_add)
         bottom.addWidget(self.btn_start)
-        bottom.addWidget(self.btn_stop)
         bottom.addWidget(self.btn_delete)
         bottom.addStretch(1)
-        self.lbl_hint = QLabel("提示：删除任务会先优雅停止其会话。")
+        self.lbl_hint = QLabel("提示：子任务常驻运行，删除任务才终止并清理其数据。")
         self.lbl_hint.setStyleSheet("color:#8a93a3; font-size:12px;")
         bottom.addWidget(self.lbl_hint)
         bottom.addWidget(self.btn_refresh)
@@ -674,31 +671,22 @@ class ManagerWindow(QMainWindow):
             self.statusBar().showMessage(
                 "所选任务无需启动（可能已在运行）。", 4000)
 
-    def _on_stop(self) -> None:
-        ids = self._selected_task_ids()
-        if not ids:
-            QMessageBox.information(self, "未选择", "请先选择要停止的任务。")
-            return
-        for tid in ids:
-            st = self.runner.get_task(tid)
-            if st and st["status"] in ("running", "waiting"):
-                self.runner.stop_task(tid, force=True)   # 强杀进程树（保留任务）
-        self._refresh()
-        self.statusBar().showMessage("已发出停止指令。", 3000)
-
     def _on_delete(self) -> None:
         ids = self._selected_task_ids()
         if not ids:
             QMessageBox.information(self, "未选择", "请先选择要删除的任务。")
             return
         if QMessageBox.question(
-            self, "确认删除", f"确认删除 {len(ids)} 个任务？运行中的博弈进程会被终止。"
+            self, "确认删除", f"确认删除 {len(ids)} 个任务？\n\n"
+            "· 运行中的博弈进程会被终止\n"
+            "· 该任务的日志/会话断点数据将一并删除（不可恢复）\n"
+            "· 子任务删除后不再自动重启"
         ) != QMessageBox.Yes:
             return
         for tid in ids:
             self.runner.remove_task(tid, force=True)
         self._refresh()
-        self.statusBar().showMessage(f"已删除 {len(ids)} 个任务。", 3000)
+        self.statusBar().showMessage(f"已删除 {len(ids)} 个任务（含数据清理）。", 3000)
 
     # ------------------------------------------------------------------
     def _refresh(self) -> None:
@@ -742,7 +730,7 @@ class ManagerWindow(QMainWindow):
         """状态栏通报：各运行窗口的轮次 + Token 汇总（每 3s 刷新一次）。"""
         running = [s for s in snaps if s["status"] == "running"]
         if not running:
-            self.lbl_hint.setText("提示：删除任务会终止其博弈进程。")
+            self.lbl_hint.setText("提示：子任务常驻运行，删除任务才终止并清理其数据。")
             return
         parts = []
         for s in running[:3]:
