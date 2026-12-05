@@ -132,7 +132,7 @@ def wait_control_done(timeout: float = 20.0) -> dict | None:
 
 def main() -> int:
     print("=" * 60)
-    print("Tri-LLM Arena 桌面引导（幂等，可重复执行）")
+    print("三人博弈系统 桌面引导（幂等，可重复执行）")
     print("=" * 60)
 
     # 1. 拉起 manager（若未运行）

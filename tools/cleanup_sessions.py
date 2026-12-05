@@ -79,7 +79,7 @@ def _size_str(paths: list[Path]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Tri-LLM Arena v2 会话日志清理/归档")
+    ap = argparse.ArgumentParser(description="三人博弈系统 v2 会话日志清理/归档")
     ap.add_argument("--archive", action="store_true", help="移动过期为归档目录 logs/_archive/")
     ap.add_argument("--delete", action="store_true", help="直接删除（需 --yes）")
     ap.add_argument("--yes", action="store_true", help="确认删除/归档（避免误操作）")

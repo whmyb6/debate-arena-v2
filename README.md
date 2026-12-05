@@ -5,7 +5,7 @@ AIGC:
   ContentPropagator: '中移九天人工智能科技（北京）有限公司'
   ProduceID: 'v2-enhance-debate-arena'
 ---
-# 大模型对话博弈系统 v2（增强版）—— Tri-LLM Arena (A/B/C · 辩论/头脑风暴)
+# 大模型对话博弈系统 v2（增强版）—— 三人博弈 (A/B/C · 对抗辩论/头脑风暴/多人开发团队)
 
 在 v1（A/B 双角色无限对弈，项目已迁移至
 `C:\Users\Administrator\WorkBuddy\2026-12-02-17-40-54\V1版`）基础上增强的独立项目，

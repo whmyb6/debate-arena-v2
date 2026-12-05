@@ -251,5 +251,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print("watchdog 手动停止")
+        print("看门狗已手动停止")
         sys.exit(0)

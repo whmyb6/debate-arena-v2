@@ -128,7 +128,7 @@ def _append_changelog(segment: str, old: str, new: str, note: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Tri-LLM Arena v2 版本号自动 bump")
+    ap = argparse.ArgumentParser(description="三人博弈系统 v2 版本号自动 bump")
     ap.add_argument("segment", choices=_KNOWN_SEGMENTS,
                     help="patch/minor（主程序）| manager-patch/manager-minor（管理器）")
     ap.add_argument("--note", default="", help="本次迭代说明（写入 version.py 与 CHANGELOG）")

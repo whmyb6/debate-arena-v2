@@ -118,7 +118,8 @@ def main(argv: list[str] | None = None) -> int:
             msg = str(payload.get("message", ""))
             lines.append(f"[系统] {msg}")
             if payload.get("level") in ("warning", "error"):
-                print(f"[{payload.get('level').upper()}] {msg}")
+                _lvl = "警告" if payload.get("level") == "warning" else "错误"
+                print(f"[{_lvl}] {msg}")
         elif event_type == "finished":
             lines.append(
                 f"[完成] 共 {payload.get('turns', 0)} 轮，"

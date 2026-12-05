@@ -92,7 +92,7 @@ def _focus_existing_manager_window() -> None:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value
-        if "多任务管理器" in title and "Tri-LLM Arena" in title:
+        if "多任务管理器" in title and "三人博弈" in title:
             found.append(hwnd)
             return False
         return True
@@ -219,6 +219,22 @@ STATUS_COLORS = {
     "stopped": "#8a93a3",
 }
 
+# 任务状态 → 中文显示（表格状态列 / 状态栏通报用）
+STATUS_CN = {
+    "running": "运行中",
+    "waiting": "等待",
+    "finished": "已完成",
+    "error": "失败",
+    "stopped": "已停止",
+}
+
+# 模式 → 中文显示（表格模式列）
+MODE_CN = {
+    "debate": "对抗辩论",
+    "brainstorm": "头脑风暴",
+    "devteam": "多人开发团队",
+}
+
 # Win32 窗口操作常量
 _SW_RESTORE = 9
 _HWND_TOPMOST = -1
@@ -279,8 +295,8 @@ def _focus_v2_window(pid: int, new_title: str | None = None) -> bool:
                     return True
             else:
                 # 标题兜底：只认 v2 系窗口（含自定义任务名的独立窗口均以
-                # 「大模型对话博弈系统」或 Tri-LLM Arena 为前缀）
-                if "大模型对话博弈系统" not in title and "Tri-LLM Arena" not in title:
+                # 「大模型对话博弈系统」或「三人博弈」为前缀）
+                if "大模型对话博弈系统" not in title and "三人博弈" not in title:
                     return True
             out.append(hwnd)
             return True
@@ -409,7 +425,7 @@ class ManagerWindow(QMainWindow):
         # ---- 表格 ----
         self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels(
-            ["任务名", "主题", "模式", "状态", "轮次", "Token", "失败", "PID", "最近活跃", "日志目录"]
+            ["任务名", "主题", "模式", "状态", "轮次", "令牌数", "失败", "PID", "最近活跃", "日志目录"]
         )
         # 所有列 Interactive：用户可自由拖拽列边界调整宽度（含任务名/主题）。
         # 预设合理的初始宽度；窗口放大时保持用户设定，不强制拉伸。
@@ -699,8 +715,8 @@ class ManagerWindow(QMainWindow):
             items = [
                 s["name"],
                 s["topic"][:40] + ("…" if len(s["topic"]) > 40 else ""),
-                s["mode"],
-                s["status"],
+                MODE_CN.get(s["mode"], s["mode"]),
+                STATUS_CN.get(s["status"], s["status"]),
                 str(s["turns"]),
                 f"{s['total_tokens']:,}" if s["total_tokens"] else "-",
                 str(s["fail_count"]) if s.get("fail_count") else "-",
@@ -737,7 +753,7 @@ class ManagerWindow(QMainWindow):
             name = s["name"][:12]
             t = s["turns"]
             tok = s["total_tokens"] or 0
-            parts.append(f"「{name}」{t}轮/{tok:,}t")
+            parts.append(f"「{name}」{t}轮/{tok:,}令牌")
         more = f" 等{len(running)}个窗口运行中" if len(running) > 3 else ""
         self.lbl_hint.setText(
             f"运行通报：{'　'.join(parts)}{more}")
@@ -772,9 +788,9 @@ class ManagerWindow(QMainWindow):
             return
         turns = snap.get("turns", 0)
         toks = snap.get("total_tokens") or 0
-        status = snap.get("status", "?")
+        status = STATUS_CN.get(snap.get("status", "?"), snap.get("status", "?"))
         self.lbl_hint.setText(
-            f"选中「{snap['name']}」 状态={status} | 轮次={turns} | Token={toks:,}"
+            f"选中「{snap['name']}」 状态={status} | 轮次={turns} | 令牌={toks:,}"
             f" | PID={snap.get('pid') or '-'}")
 
     @staticmethod

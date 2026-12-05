@@ -218,7 +218,7 @@ class SpeakerPanel(QGroupBox):
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_key.setPlaceholderText("sk-...（仅本机加密保存，日志中自动脱敏）")
-        form.addRow("API Key", self.api_key)
+        form.addRow("接口密钥", self.api_key)
 
         self.model = QComboBox()
         self.model.setEditable(True)  # 支持下拉选择 + 手工输入
@@ -251,7 +251,7 @@ class SpeakerPanel(QGroupBox):
         self.max_tokens = QSpinBox()
         self.max_tokens.setRange(1, 262144)
         self.max_tokens.setSingleStep(256)
-        row.addWidget(QLabel("max_tokens"))
+        row.addWidget(QLabel("最大令牌数"))
         row.addWidget(self.max_tokens)
         row.addStretch(1)
         wrap = QWidget()
@@ -675,7 +675,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         title = (self.WINDOW_TITLE_OVERRIDE
-                 or f"大模型对话博弈系统 {full_title()} | Tri-LLM Arena (A/B/C · 辩论/头脑风暴)")
+                 or f"大模型对话博弈系统 {full_title()} | 三人博弈 (A/B/C · 辩论/头脑风暴)")
         self.setWindowTitle(title)
         self.resize(1500, 960)
 
@@ -742,10 +742,10 @@ class MainWindow(QMainWindow):
         self.card_elapsed = StatCard("运行时长", "00:00:00")
         self.card_turns = StatCard("完成轮次", "0")
         self.card_judgements = StatCard("C 评估次数", "0")
-        self.card_a_tokens = StatCard("A tokens", "0")
-        self.card_b_tokens = StatCard("B tokens", "0")
-        self.card_c_tokens = StatCard("C tokens", "0")
-        self.card_total_tokens = StatCard("合计 tokens", "0")
+        self.card_a_tokens = StatCard("A 令牌数", "0")
+        self.card_b_tokens = StatCard("B 令牌数", "0")
+        self.card_c_tokens = StatCard("C 令牌数", "0")
+        self.card_total_tokens = StatCard("合计令牌数", "0")
         for c in (self.card_status, self.card_elapsed, self.card_turns,
                   self.card_judgements, self.card_a_tokens, self.card_b_tokens,
                   self.card_c_tokens, self.card_total_tokens):

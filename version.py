@@ -124,7 +124,11 @@ APP_NAME = "大模型对话博弈系统 v2"
 #   · 并发闸对齐：launch_independent 同样受 max_concurrent 约束（超限排队），
 #     「最大并发」旋钮不再形同虚设；GUI 移除「停止选中」按钮；
 #   · 新增 tests/test_task_manager_enhance.py（8 项）  # 2026-12-05 bump
-VERSION = "2.12.0"
+# v2.13 界面全面中文化：管理器状态列/模式列显示中文（运行中/等待/已完成/失败/已停止、
+#   对抗辩论/头脑风暴/多人开发团队），设置窗口标签（接口密钥/模型名/最大令牌数）、
+#   统计卡片（A/B/C 令牌数/合计令牌数）、窗口标题品牌（Tri-LLM Arena → 三人博弈）、
+#   CLI 日志级别显示（[警告]/[错误]）、工具/文档品牌名全部改为中文  # 2026-12-05 bump
+VERSION = "2.13.0"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -173,7 +177,9 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 #   - 删除连带清理数据（runner_logs / 断点目录）；
 #   - task_id 唯一化 + 并发闸对齐（launch_independent 受 max_concurrent 约束）；
 #   - GUI 移除「停止选中」按钮  # 2026-12-05 bump
-MANAGER_VERSION = "1.5.0"
+# v1.6 管理器界面中文化：表格状态列/模式列显示中文、列头「令牌数」、
+#   状态栏通报状态/令牌中文（运行中/等待/已完成/失败/已停止）  # 2026-12-05 bump
+MANAGER_VERSION = "1.6.0"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )
@@ -208,8 +214,8 @@ def manager_version_string() -> str:
 
 
 def manager_full_title() -> str:
-    """管理器窗口标题用：Tri-LLM Arena · 多任务管理器 v1.0.0。"""
-    return f"Tri-LLM Arena · 多任务管理器 {manager_version_string()}"
+    """管理器窗口标题用：三人博弈管理器 · 多任务管理器 v1.0.0。"""
+    return f"三人博弈 · 多任务管理器 {manager_version_string()}"
 
 
 def bump_manager(segment: str = "patch") -> str:
@@ -230,8 +236,8 @@ def version_string() -> str:
 
 
 def full_title() -> str:
-    """窗口标题用：Tri-LLM Arena v2.4.0。"""
-    return f"Tri-LLM Arena {version_string()}"
+    """窗口标题用：三人博弈 v2.4.0。"""
+    return f"三人博弈 {version_string()}"
 
 
 def bump(segment: str = "patch") -> str:
