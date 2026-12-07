@@ -545,6 +545,9 @@ class Journal:
             ctx["turns"] = recent_part
             # 记录分卷偏移量：恢复时按序拼接分卷 + 近期
             payload["context"]["turns_pages_last"] = payload.get("last_turn", 0)
+            # v2.13.3：基准轮号 = 移入分卷的轮数（供摘要块真实轮号对齐）
+            # 通过 state.json 落盘；恢复时 restore_state 依据
+            # turns_pages_last - len(turns) 推算，此处无需额外字段。
         tmp = self.session_dir / (self.STATE_FILE + ".tmp")
         final = self.session_dir / self.STATE_FILE
         try:

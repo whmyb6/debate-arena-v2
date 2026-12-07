@@ -136,7 +136,24 @@ APP_NAME = "大模型对话博弈系统 v2"
 #   ② GUI 子任务强制无限轮（_load_tasks 对 managed_by=gui 的任务自愈 max_turns→0，
 #   杜绝旧数据/外部写入把任务设成有限轮导致「跑 N 轮自动停止」；
 #   有限轮语义仅保留给 CLI/runner 任务）。测试 72/72 + 离屏 42/42  # 2026-12-07 bump
-VERSION = "2.13.2"
+# v2.13.3 长期记忆系统修复（审查驱动，P0/P1）：
+#   · 主题键 bigram 垃圾键过滤：_extract_topic_keys 弃用 2 字 bigram（「开发全新
+#     的AI智能体应用系统」曾切出 体应/全新/发全 等碎片挤占 64 键上限、污染匹配
+#     与漂移判定），改为 ≥3 字连续中文短语；register_topic_keys 拒绝 2 字键 +
+#     子串去重（「分层」⊂「分层架构」只留长键）；restore 时清洗历史遗留垃圾键；
+#   · 冲突解决闭环：ConflictEntry 增 resolved/resolve_turn，新增
+#     mark_conflict_resolved()，C 判定修复后可标记；get_conflicts 默认过滤已解决，
+#     judge/speaker 注入视图不再携带已解决冲突（同题不反复指摘）；
+#   · 上下文摘要真实轮号对齐：context 增加 _turns_base（state_pages 分卷基准），
+#     maybe_summarize/_build_summary_text 用真实轮号算块边界——修复长会话
+#     summary_interval 停滞（turns 分卷后 only 块1 生成、后续永不滚动）；
+#     恢复时从 turns_pages_last 兼容推算基准（旧快照无缝升级）；
+#   · 长期记忆检查点启用：orchestrator 每轮触发 _maybe_checkpoint_async（后台线程，
+#     复用 summary 独立客户端），把窗口外迭代区间压成滚动纪要写入 memory.checkpoints，
+#     修复 set_checkpoint 无调用点（功能死代码）；
+#   · 新增测试 4 项（bigram 过滤 / 冲突闭环 / 摘要真实轮号 / 恢复基准兼容）。
+#     测试 76/76 + 离屏 42/42  # 2026-12-07 bump
+VERSION = "2.13.3"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------

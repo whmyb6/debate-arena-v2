@@ -624,6 +624,16 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
             self._maybe_summarize_async(
                 interval=self.config.summary_interval,
             )
+        # 长期记忆检查点（v2.13.3）：每 CHECKPOINT_BLOCK_TURNS 轮把窗口外
+        # 历史压成滚动摘要存入 memory.checkpoints（后台线程，不阻塞主循环）。
+        # 仅在 memory 启用且已有上下文时触发，补全审视发现的"检查点空置"。
+        if self.config.memory_enabled and self.config.summary_interval > 0:
+            try:
+                self._maybe_checkpoint_async(
+                    interval=max(20, self.config.summary_interval),
+                )
+            except Exception:
+                pass
 
         # C 评估（每 judge_interval 轮；dev-team 模式 F 架构师默认每轮评估，
         # 保证"指导 D 提需求、指导 E 改代码"的监督闭环连续不断）

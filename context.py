@@ -43,6 +43,10 @@ class ConversationContext:
         self.summary_interval: int = 0
         #: 摘要块缓存 {block_idx: text}
         self._summary_blocks: dict[int, str] = {}
+        #: 摘要基准轮（v2.13.3）：state_pages 分卷移走旧轮后，_turns 的
+        #: 起点不再是第 1 轮。此处记录已移入分卷的轮数，使摘要块索引
+        #: 与真实轮号对齐（修复长会话 summary_interval 停滞）。
+        self._turns_base: int = 0
         #: 长期记忆（v2）
         self.memory: LongMemory | None = None
         #: 注入 A/B 的长期记忆字符预算（v2 修复 P1：控制 prompt 规模，
@@ -165,6 +169,13 @@ class ConversationContext:
                 turns.append(tt)
             self._turns = turns
             self._refresh_chars_cache()
+            # 分卷基准轮（v2.13.3）：turns 的全局轮号偏移
+            tb = data.get("turns_base") or 0
+            if data.get("turns_pages_last"):
+                # 兼容旧快照：turns_pages_last 是最后写入分卷的轮号，
+                # base ≈ 移走的轮数 = turns_pages_last - len(当前 turns)
+                tb = int(data["turns_pages_last"]) - len(turns)
+            self._turns_base = max(0, int(tb or 0))
             # 摘要块
             blocks = data.get("summary_blocks") or {}
             if isinstance(blocks, dict):
@@ -393,39 +404,72 @@ class ConversationContext:
             f"【{label}】{self._c_reminder}"
         )
 
+    def _real_turn_base(self) -> int:
+        """当前 _turns 中第一条在全局轮号序列中的偏移（v2.13.3）。
+
+        分卷移走旧轮后，_turns[0] 的真实轮号 = self._turns_base + 1。
+        摘要块的轮号区间用真实轮号表述，保证长会话持续滚动摘要。
+        """
+        return max(0, int(getattr(self, "_turns_base", 0) or 0))
+
+    def set_turns_base(self, base: int) -> None:
+        """设置分卷基准轮（journal 分卷后由恢复/保存流程同步）。"""
+        with self._lock:
+            self._turns_base = max(0, int(base or 0))
+
     def _build_summary_text(self) -> str:
         with self._lock:
             if not self._turns or self.summary_interval <= 0:
                 return ""
+            base = self._real_turn_base()
             n = self._window_turns
-            cutoff = len(self._turns) - n
-            if cutoff <= 0 or not self._summary_blocks:
+            local_cutoff = len(self._turns) - n
+            max_global = base + local_cutoff
+            if local_cutoff < 1 or not self._summary_blocks:
                 return ""
             per = self.summary_interval
             parts: list[str] = []
-            for block_idx in range(1, cutoff // per + 1):
+            for block_idx in range(1, (max_global + per - 1) // per + 1):
                 text = self._summary_blocks.get(block_idx)
                 if text:
                     parts.append(f"[§{(block_idx - 1) * per + 1}-{block_idx * per}] {text}")
             return "\n".join(parts)
 
     def maybe_summarize(self, interval: int, summarizer=None) -> None:
-        """在轮次结束时检查并补齐窗口外摘要块（幂等，按块去重）。"""
+        """在轮次结束时检查并补齐窗口外摘要块（幂等，按块去重）。
+
+        块索引 = 真实轮号对齐（含分卷基准）：分卷移走旧轮后，摘要仍
+        按全局轮号推进，但只对内存中仍持有的 turns 生成内容；已移入
+        分卷的区间用占位标记，避免误标"无内容"且不重复生成。
+        """
         with self._lock:
             if interval <= 0:
                 return
             self.summary_interval = interval
+            base = self._real_turn_base()
             n = self._window_turns
-            cutoff = len(self._turns) - n
-            if cutoff < interval:
+            # 内存中已滚出窗口的轮数（仅内存 turns 参与内容生成）
+            local_cutoff = len(self._turns) - n
+            if local_cutoff < 1:
                 return
-            latest_block = cutoff // interval
+            # 这些滚出窗口的轮在全局轮号里的上限 = base + local_cutoff
+            max_global = base + local_cutoff
+            # 覆盖到 max_global 的最后一个块（可能部分在内存内）
+            latest_block = (max_global + interval - 1) // interval
             for block_idx in range(1, latest_block + 1):
                 if block_idx in self._summary_blocks:
                     continue
-                start = (block_idx - 1) * interval
-                end = min(block_idx * interval, cutoff)
-                texts = self._turns[start:end]
+                start_global = (block_idx - 1) * interval + 1
+                end_global = min(block_idx * interval, max_global)
+                # 与内存 turns 的交集（内存轮号范围 base+1 .. base+len）
+                if end_global < base + 1 or start_global > base + local_cutoff:
+                    # 区间完全在分卷内 / 超出内存：占位，不生成
+                    self._summary_blocks[block_idx] = "（历史区间已移入分卷）"
+                    continue
+                lo_local = max(start_global, base + 1) - (base + 1)
+                hi_local = max(0, end_global - (base + 1))
+                hi_local = min(hi_local, len(self._turns))
+                texts = self._turns[lo_local:hi_local]
                 lines: list[str] = []
                 for t in texts:
                     if t.failed:

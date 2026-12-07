@@ -214,12 +214,98 @@ class OrchestratorThreadsMixin:
             self._bg_mark_started(self._summary_thread.name)
             self._summary_thread.start()
 
-    def _async_summarizer_callable(self, raw_text: str) -> str | None:
+    def _maybe_checkpoint_async(self, interval: int) -> None:
+        """长期记忆检查点（v2.13.3）：把窗口外历史压成滚动摘要。
+
+        复用后台摘要线程（与 ctx.summary_blocks 同一调度位），
+        但结果写入 self.memory 的 checkpoints（LongMemory.set_checkpoint），
+        修复"检查点空置"缺陷 —— 长会话早期历史以摘要形式留存，
+        不依赖全量 state.json 兜底。幂等：按块号去重。
+        """
+        mem = getattr(self, "memory", None)
+        ctx = getattr(self, "ctx", None)
+        if mem is None or ctx is None:
+            return
+        with self._summary_lock:
+            if interval <= 0 or self._summary_running:
+                return
+            self._summary_running = True
+
+        def _worker() -> None:
+            try:
+                with ctx._lock:
+                    base = getattr(ctx, "_turns_base", 0) or 0
+                    turns = list(ctx._turns)
+                    n = ctx._window_turns
+                    per = interval
+                    local_cutoff = len(turns) - n
+                    if local_cutoff < 1:
+                        return
+                    max_global = base + local_cutoff
+                    latest = (max_global + per - 1) // per
+                    needed = []
+                    existing = {c.block_idx for c in mem.get_checkpoints()}
+                    for block_idx in range(1, latest + 1):
+                        if block_idx in existing:
+                            continue
+                        s_g = (block_idx - 1) * per + 1
+                        e_g = min(block_idx * per, max_global)
+                        if e_g < base + 1 or s_g > max_global:
+                            continue  # 完全在分卷内，无内存数据
+                        lo = max(s_g, base + 1) - (base + 1)
+                        hi = max(0, e_g - (base + 1))
+                        hi = min(hi, len(turns))
+                        texts = turns[lo:hi]
+                        lines = []
+                        for t in texts:
+                            if t.failed:
+                                continue
+                            if (t.question or "").strip():
+                                lines.append(f"A：{t.question.strip()[:60]}")
+                            if (t.answer or "").strip():
+                                lines.append(f"B：{t.answer.strip()[:60]}")
+                        raw = "\n".join(lines)
+                        if not raw.strip():
+                            continue
+                        needed.append((block_idx, s_g, e_g, raw))
+                # 已落盘的关键记忆（共识/冲突/提醒）是更可靠的摘要源，
+                # 模型摘要失败时仍有本地占位，永不阻断主流程。
+                for block_idx, s_g, e_g, raw in needed:
+                    summary = self._async_summarizer_callable(
+                        raw,
+                        system_override=(
+                            "你是软件开发团队的迭代综述助手。请把以下迭代区间"
+                            "的对话压缩为 120 字以内的工程纪要：保留冻结契约、"
+                            "验收标准、发现的缺陷与整改要求。只输出纪要正文。"
+                        ),
+                    )
+                    if not summary:
+                        summary = f"{len(raw)} 字迭代记录（区间 §{s_g}-{e_g}）"
+                    mem.set_checkpoint(block_idx, f"{s_g}-{e_g}", summary)
+            except Exception:
+                pass
+            finally:
+                with self._summary_lock:
+                    self._summary_running = False
+
+        with self._summary_lock:
+            if self._summary_thread is not None and self._summary_thread.is_alive():
+                self._summary_running = False
+                return
+            self._summary_thread = threading.Thread(
+                target=_worker, name="checkpoint-background", daemon=True
+            )
+            self._bg_mark_started(self._summary_thread.name)
+            self._summary_thread.start()
+
+    def _async_summarizer_callable(self, raw_text: str, *,
+                                   system_override: str | None = None) -> str | None:
         """后台摘要线程内执行的模型摘要（慢调用，不碰主线程）。
 
         使用独立的 _summary_client（按 speaker_c 配置惰性创建），
         与 C 评估线程共享的网络端点独立连接，避免流式回调串台。
         模型名标记为 <c_model>(summary)，便于日志区分摘要调用。
+        system_override：v2.13.3 checkpoint 摘要自定义 system prompt。
         """
         try:
             with self._summary_lock:
@@ -239,7 +325,7 @@ class OrchestratorThreadsMixin:
                     )
                     self._summary_client = LlmClient(cfg)
             client = self._summary_client
-            system = (
+            system = system_override or (
                 "你是头脑风暴摘要助手。请把一段头脑风暴对话压缩为 200 字以内的"
                 "阶段成果摘要，保留已产生的候选方案、新角度、双方认可的阶段性结论"
                 "与尚未解决的分歧。只输出摘要正文。"

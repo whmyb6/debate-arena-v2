@@ -6,6 +6,29 @@
 
 ---
 
+## v2.13.3（2026-12-07）— 长期记忆系统修复（主题键/冲突闭环/摘要滚动/检查点）
+
+### 变更
+- **主题键 bigram 垃圾键过滤**：`_extract_topic_keys` 弃用 2 字 bigram（原会把
+  「开发全新的AI智能体应用系统」切出 体应/全新/发全 等无语义碎片，挤占 64 条键
+  上限、污染话题匹配与漂移判定），改为提取 ≥3 字连续中文短语；`register_topic_keys`
+  拒绝 2 字键并与既有键做子串去重（「分层」⊂「分层架构」只保留长键）；
+  断点恢复时自动清洗历史遗留垃圾键
+- **冲突解决闭环**：`ConflictEntry` 新增 `resolved`/`resolve_turn`；
+  新增 `mark_conflict_resolved()`；`get_conflicts` 默认只返回未解决冲突，
+  注入 judge/speaker 视图不再携带已解决项——同一问题不被反复指摘
+- **上下文摘要真实轮号对齐**：`ConversationContext` 新增 `_turns_base`
+  （state_pages 分卷基准轮），`maybe_summarize`/`_build_summary_text` 用真实轮号
+  计算块边界——修复长会话摘要停滞（turns 移入分卷后只剩块 1、后续永不滚动）；
+  旧快照从 `turns_pages_last` 兼容推算基准，无缝升级
+- **长期记忆检查点启用**：每轮触发 `_maybe_checkpoint_async`（后台线程，复用摘要
+  独立客户端），把窗口外迭代区间压成滚动工程纪要写入 `memory.checkpoints`——
+  修复 `set_checkpoint` 无调用点的功能死代码，长会话不再只靠全量 state.json 兜底
+- **测试**：新增 4 项（bigram 过滤 / 冲突闭环 / 摘要真实轮号 / 恢复基准兼容）；
+  全量 76/76 + 离屏 42/42
+
+---
+
 ## v2.13.2（2026-12-07）— 设置窗口滚动条 + GUI 子任务强制无限轮
 
 ### 变更

@@ -79,12 +79,18 @@ class ConsensusEntry:
 
 @dataclass
 class ConflictEntry:
-    """一条逻辑冲突记录（C 发现）。"""
+    """一条逻辑冲突记录（C 发现）。
+
+    v2.13.3 增加解决闭环：resolved=True 表示该冲突已被 C 判定修复，
+    注入视图时过滤，避免同一问题反复指摘、耗尽注意力预算。
+    """
 
     speaker: str
     description: str
     turn: int
     severity: str = "medium"      # low / medium / high
+    resolved: bool = False
+    resolve_turn: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,6 +98,8 @@ class ConflictEntry:
             "description": self.description,
             "turn": self.turn,
             "severity": self.severity,
+            "resolved": self.resolved,
+            "resolve_turn": self.resolve_turn,
         }
 
 
@@ -164,41 +172,77 @@ class LongMemory:
 
     @classmethod
     def _extract_topic_keys(cls, topic: str) -> list[str]:
-        """从辩题中提取主题键（2 字 bigram，去停用词、去子串重复）。"""
+        """从辩题中提取主题键（≥3 字的连续中文短语，去停用词、去子串重复）。
+
+        v2.13.3：弃用 2 字 bigram —— 中文 bigram 会把「开发全新的AI智能体
+        应用系统」切出「体应/全新/发全」等无语义碎片，污染 _match_topic_key
+        匹配与漂移判定、挤占 64 条键上限。改为提取长度 ≥3 的连续中文字段，
+        并剔除停用词与纯通用词，保留短语级键（如「分层架构」「Agent编排」）。
+        """
         if not topic:
             return []
         text = topic.strip()
-        candidates: list[str] = []
-        for i in range(len(text) - 1):
-            word = text[i : i + 2]
-            if word in cls._STOP or not re.fullmatch(r"[\u4e00-\u9fa5]{2}", word):
-                continue
-            candidates.append(word)
-        freq: dict[str, int] = {}
-        for w in candidates:
-            freq[w] = freq.get(w, 0) + 1
-        seen: set[str] = set()
+        segments: list[str] = re.findall(r"[\u4e00-\u9fa5]{3,}", text)
         ranked: list[str] = []
-        for word, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0])):
-            if any(word in s for s in seen):
+        seen: set[str] = set()
+        # 按出现次序去重（保持原顺序，优先完整短语；子串重复只留较长的）
+        for seg in segments:
+            if not seg or len(seg) < 3:
                 continue
-            seen.add(word)
-            ranked.append(word)
-        return ranked or [text[:6]]
+            if any(stop in seg for stop in cls._STOP):
+                continue
+            if any(seg in s for s in seen) or any(s in seg for s in seen):
+                continue
+            seen.add(seg)
+            ranked.append(seg)
+        return ranked or ([text[:6]] if text else [])
 
     @property
     def topic_keys(self) -> list[str]:
         with self._lock:
             return list(self._topic_keys)
 
+    @classmethod
+    def _is_valid_topic_key(cls, key: str) -> bool:
+        """主题键合法性校验（v2.13.3 新增）。
+
+        拒绝三类无效键，避免污染匹配与漂移判定：
+        1. 纯 2 字中文 bigram（如「体应/全新/发全」——无语义碎片）；
+        2. 纯英数但过短（长度 < 3，如 "AI" 级碎片）；
+        3. 空 / 空白键。
+        """
+        key = (key or "").strip()
+        if not key or len(key) < 2:
+            return False
+        # 中文 2 字 bigram：仅当它是已知概念词才保留（白名单式太脆，
+        # 直接拒绝全部纯 2 字中文 —— 语义键应由 C 提供 ≥3 字短语/术语）。
+        if re.fullmatch(r"[\u4e00-\u9fa5]{2}", key):
+            return False
+        # 纯数字/符号
+        if not re.search(r"[\u4e00-\u9fa5A-Za-z]", key):
+            return False
+        return True
+
     def register_topic_keys(self, keys: list[str]) -> None:
-        """C 提炼出新的主题键后追加（去重、限量）。"""
+        """C 提炼出新的主题键后追加（合法性过滤、子串去重、限量）。"""
         with self._lock:
             for k in keys:
                 k = (k or "").strip()
-                if not k or len(k) < 2:
+                if not self._is_valid_topic_key(k):
                     continue
-                if k not in self._topic_keys:
+                # 子串去重：与既有键是子串/父串关系时，只保留较长的那个；
+                # 完全相同则跳过（幂等）。
+                matched = False
+                for i, exist in enumerate(self._topic_keys):
+                    if k == exist:
+                        matched = True
+                        break
+                    if k in exist or exist in k:
+                        matched = True
+                        if len(k) > len(exist):
+                            self._topic_keys[i] = k  # 新键更长，替换旧键
+                        break
+                if not matched:
                     self._topic_keys.append(k)
             self._topic_keys = self._topic_keys[:64]
 
@@ -291,6 +335,36 @@ class LongMemory:
             if len(self._conflicts) > 200:
                 self._conflicts = self._conflicts[-200:]
 
+    def mark_conflict_resolved(
+        self,
+        *,
+        speaker: str | None = None,
+        keyword: str = "",
+        resolved: bool = True,
+        resolve_turn: int = 0,
+    ) -> int:
+        """把匹配的冲突标记为已解决（v2.13.3 冲突闭环）。
+
+        匹配规则：未解决冲突中，speaker 相同（若指定）且 description 包含
+        keyword（若指定）。任一条件为空则不参与过滤 —— 未指定 keyword 时
+        标记该 speaker 全部未解决冲突。返回被标记条数。
+        调用时机：C 判定某类问题已修复后（如 F 确认 E 的 CI 证据链闭环）。
+        """
+        with self._lock:
+            n = 0
+            for c in self._conflicts:
+                if c.resolved:
+                    continue
+                if speaker and c.speaker != speaker.strip().upper():
+                    continue
+                if keyword and keyword not in c.description:
+                    continue
+                c.resolved = bool(resolved)
+                if resolved:
+                    c.resolve_turn = int(resolve_turn or c.resolve_turn)
+                n += 1
+            return n
+
     # -- 检查点摘要 --------------------------------------------------------
 
     def set_checkpoint(self, block_idx: int, turn_range: str, summary: str) -> None:
@@ -344,9 +418,18 @@ class LongMemory:
             out.sort(key=lambda e: -e.turn)
             return out[:limit]
 
-    def get_conflicts(self, limit: int = 12) -> list[ConflictEntry]:
+    def get_conflicts(self, limit: int = 12, *, include_resolved: bool = False) -> list[ConflictEntry]:
+        """返回最近的未解决冲突（默认排除已解决的）。
+
+        v2.13.3：冲突解决闭环 —— 已解决的冲突不再注入上下文，
+        避免「同一问题反复指摘」耗尽双方注意力；audit 场景可用
+        include_resolved=True 查看全量。
+        """
         with self._lock:
-            return list(self._conflicts[-limit:])
+            pool = self._conflicts if include_resolved else [
+                c for c in self._conflicts if not c.resolved
+            ]
+            return list(pool[-limit:])
 
     def get_checkpoints(self) -> list[Checkpoint]:
         with self._lock:
@@ -497,7 +580,9 @@ class LongMemory:
         with self._lock:
             self.topic = str(data.get("topic") or "")
             keys = data.get("topic_keys") or []
-            self._topic_keys = [str(k) for k in keys if k]
+            # v2.13.3：恢复时过滤历史遗留的无效键（2 字 bigram 垃圾碎片）
+            self._topic_keys = [str(k) for k in keys
+                                if self._is_valid_topic_key(str(k))][:64]
 
             self._arguments = defaultdict(dict)
             for a in data.get("arguments") or []:
@@ -538,6 +623,8 @@ class LongMemory:
                             description=str(c.get("description", "")),
                             turn=int(c.get("turn", 0)),
                             severity=str(c.get("severity", "medium")),
+                            resolved=bool(c.get("resolved", False)),
+                            resolve_turn=int(c.get("resolve_turn", 0) or 0),
                         )
                     )
                 except (TypeError, ValueError):

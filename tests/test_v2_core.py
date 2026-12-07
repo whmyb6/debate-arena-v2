@@ -712,3 +712,73 @@ def main() -> None:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# --------------------------------------------------------------------------
+# 4. v2.13.3 长期记忆：垃圾键过滤 / 冲突闭环 / 摘要真实轮号
+# --------------------------------------------------------------------------
+
+def test_memory_topic_key_bigram_filter() -> None:
+    """v2.13.3：中文 bigram 垃圾键不再进入主题键（体应/全新/发全等）。"""
+    mem = LongMemory(topic="开发全新的AI智能体应用系统")
+    bad = [k for k in mem.topic_keys if len(k) == 2]
+    check("bigram 垃圾键被过滤", not bad, f"仍有 2 字键: {bad}")
+    # register 同样拒绝 2 字键与短碎片
+    mem.register_topic_keys(["体应", "全新", "AI", "分层架构", "RAG", "分层"])
+    check("register 拒绝 2 字键", "体应" not in mem.topic_keys and "全新" not in mem.topic_keys)
+    check("register 吸收子串键", "分层" not in mem.topic_keys)
+    check("register 保留合法键", "分层架构" in mem.topic_keys and "RAG" in mem.topic_keys)
+
+
+def test_memory_conflict_resolution_loop() -> None:
+    """v2.13.3：冲突解决闭环 —— 标记解决后注入视图不再携带。"""
+    mem = LongMemory(topic="测试")
+    mem.add_conflict("E", "提供伪造文件哈希", turn=80, severity="high")
+    mem.add_conflict("E", "API 无认证", turn=82, severity="high")
+    mem.add_conflict("D", "预算冲突", turn=80, severity="medium")
+    check("初始未解决 3 条", len(mem.get_conflicts(10)) == 3)
+
+    n = mem.mark_conflict_resolved(speaker="E", keyword="伪造文件哈希", resolve_turn=85)
+    check("标记解决 1 条", n == 1)
+    remaining = mem.get_conflicts(10)
+    check("未解决余 2 条", len(remaining) == 2)
+    check("已解决不出现在未解决列表",
+          all(c.description != "提供伪造文件哈希" for c in remaining))
+    all_conf = mem.get_conflicts(10, include_resolved=True)
+    r = [c for c in all_conf if c.resolved]
+    check("全量含已解决且带解决轮次", len(r) == 1 and r[0].resolve_turn == 85)
+    # export/restore 往返
+    m2 = LongMemory(topic="x")
+    m2.restore(mem.export())
+    check("restore 后未解决 2 条", len(m2.get_conflicts(10)) == 2)
+    check("restore 后全量 3 条", len(m2.get_conflicts(10, include_resolved=True)) == 3)
+    # judge 视图过滤
+    view = mem.memory_for_judge([], turn=86)
+    check("judge 视图不含已解决冲突", "伪造文件哈希" not in view)
+
+
+def test_context_summary_real_turn_alignment() -> None:
+    """v2.13.3：分卷后摘要块用真实轮号对齐（长会话摘要不再停滞）。"""
+    ctx = ConversationContext(window_turns=30)
+    ctx.set_summary_interval(20)
+    ctx.set_turns_base(60)  # 前 60 轮已移入分卷
+    for i in range(61, 101):  # 内存 40 轮
+        ctx.append_turn(Turn(index=i, question=f"Q{i}", answer=f"A{i}"))
+    ctx.maybe_summarize(20, summarizer=lambda raw: f"摘要({len(raw)}字)")
+    blocks = ctx._summary_blocks
+    check("分卷内块占位", "分卷" in blocks.get(1, ""))
+    check("内存内块生成真实摘要", str(blocks.get(4, "")).startswith("摘要"), str(blocks.get(4)))
+    txt = ctx._build_summary_text()
+    check("注入文本含摘要块", "§41-60" in txt or "§61-80" in txt)
+
+
+def test_context_restore_turns_base_compat() -> None:
+    """v2.13.3：旧快照（turns_pages_last）恢复时推算分卷基准。"""
+    ctx = ConversationContext(window_turns=30)
+    data = {
+        "turns": [{"index": 81, "question": "q", "answer": "a", "failed": False}],
+        "turns_pages_last": 96,
+        "summary_blocks": {},
+    }
+    ctx.restore_state(data)
+    check("恢复推算 turns_base", ctx._turns_base == 95, str(ctx._turns_base))
