@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -475,6 +476,19 @@ class SettingsDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setSpacing(10)
 
+        # ---- 可滚动内容区（A/B/C 模型标签页 + 辩题与运行设置）----
+        # 设置项随版本增多，窗口固定高度下可能溢出；整个内容区放入
+        # QScrollArea，右侧出现垂直滚动条，底部按钮始终固定在窗口底部。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)      # 内容自适应滚动区宽度
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        _content = QWidget()
+        _cl = QVBoxLayout(_content)
+        _cl.setContentsMargins(0, 0, 0, 0)
+        _cl.setSpacing(10)
+
         # ---- A/B/C 模型标签页 ----
         tabs = QTabWidget()
         self.panel_a = SpeakerPanel(Speaker.A)
@@ -483,7 +497,7 @@ class SettingsDialog(QDialog):
         tabs.addTab(self.panel_a, "模型 A")
         tabs.addTab(self.panel_b, "模型 B")
         tabs.addTab(self.panel_c, "模型 C（评估/引导/评测）")
-        outer.addWidget(tabs, 1)
+        _cl.addWidget(tabs)
 
         # ---- 辩题与运行设置 ----
         gen = QGroupBox("辩题与运行设置")
@@ -564,7 +578,12 @@ class SettingsDialog(QDialog):
         )
         adv.setStyleSheet("color:#8b95a3; font-size:11px;")
         gf.addRow("", adv)
-        outer.addWidget(gen)
+        _cl.addWidget(gen)
+
+        # 内容区装配进滚动区
+        _cl.addStretch(1)
+        scroll.setWidget(_content)
+        outer.addWidget(scroll, 1)
 
         # ---- 底部按钮 ----
         btns = QDialogButtonBox(

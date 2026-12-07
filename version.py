@@ -132,7 +132,11 @@ APP_NAME = "大模型对话博弈系统 v2"
 #   gui.run_app 的 --auto-start 分支仍调用已删除的 _on_start（AttributeError 秒崩），
 #   _on_start_toggle 内也残留 self._on_start() 死亡调用——子任务窗口被管理器拉起即崩，
 #   跨重启恢复的永久守护因子进程秒退而循环重启。修复为统一走 _on_start_toggle  # 2026-12-05 bump
-VERSION = "2.13.1"
+# v2.13.2 ① 设置窗口增加右侧垂直滚动条（内容整体放入 QScrollArea，底部按钮固定）；
+#   ② GUI 子任务强制无限轮（_load_tasks 对 managed_by=gui 的任务自愈 max_turns→0，
+#   杜绝旧数据/外部写入把任务设成有限轮导致「跑 N 轮自动停止」；
+#   有限轮语义仅保留给 CLI/runner 任务）。测试 72/72 + 离屏 42/42  # 2026-12-07 bump
+VERSION = "2.13.2"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------

@@ -225,6 +225,15 @@ class TaskRunner:
                 for item in data.get("tasks", []):
                     spec = TaskSpec.from_dict(item)
                     st = TaskState(spec=spec, status="waiting")
+                    # v2.13.2 语义自愈：管理器新增的 GUI 子任务一律无限轮。
+                    # GUI 子任务由用户手动停止（或删除任务终止），任何持久化的
+                    # max_turns>0（旧数据/外部写入）都会被修正为 0，避免任务
+                    # 悄悄跑到 N 轮后自动停止、与「无限」诉求冲突。
+                    if spec.managed_by == "gui" and spec.max_turns != 0:
+                        self._logger.warning(
+                            "任务 %s 携带 max_turns=%d（GUI 任务应为无限），"
+                            "强制修正为 0", spec.task_id, spec.max_turns)
+                        spec.max_turns = 0
                     # adopted 任务重启后恢复为 running（进程可能仍在），runner 任务无法
                     # 跨重启继续（进程已消亡），恢复为 waiting 由调度器重新拉起。
                     if spec.managed_by == "adopted":

@@ -82,12 +82,16 @@ def test_permanent_task_auto_restart_on_exit() -> None:
 
 
 def test_finite_task_does_not_restart() -> None:
-    """有限轮次任务跑完 → finished，不自动重启。"""
+    """有限轮次任务跑完 → finished，不自动重启。
+
+    v2.13.2 起 GUI 任务强制无限轮（自愈），有限轮语义仅适用于
+    CLI（runner）任务，故改用 managed_by="runner" 验证。
+    """
     from task_runner import TaskRunner
 
     runner = TaskRunner(max_concurrent=1, auto_start=False,
                         base_dir=Path(tempfile.mkdtemp()))
-    spec = runner.add_task(name="有限任务", topic="f", managed_by="gui",
+    spec = runner.add_task(name="有限任务", topic="f", managed_by="runner",
                            max_turns=3, permanent=True)
     st = runner._states[spec.task_id]
     st.proc = mock.Mock()
@@ -225,13 +229,17 @@ def test_permanent_task_recovers_after_manager_restart() -> None:
 
 
 def test_finite_or_nonpermanent_task_not_autorecovered() -> None:
-    """有限轮 / 非永久任务重启后保持 stopped，不自动拉起。"""
+    """有限轮 / 非永久任务重启后保持 stopped，不自动拉起。
+
+    v2.13.2 起 GUI 任务强制无限轮（_load_tasks 自愈），故「有限轮」
+    语义用 CLI（runner）任务验证。
+    """
     from task_runner import TaskRunner
 
     tmp = Path(tempfile.mkdtemp())
     runner = TaskRunner(max_concurrent=1, auto_start=False, base_dir=tmp)
-    # 有限轮任务
-    spec1 = runner.add_task(name="有限任务", topic="f", managed_by="gui",
+    # 有限轮任务（CLI 语义）
+    spec1 = runner.add_task(name="有限任务", topic="f", managed_by="runner",
                             max_turns=3, permanent=True)
     st1 = runner._states[spec1.task_id]
     st1.status = "running"
@@ -256,3 +264,48 @@ def test_finite_or_nonpermanent_task_not_autorecovered() -> None:
     assert st2b is not None and st2b.status == "stopped", \
         f"非永久任务重启后应 stopped（实际 {st2b.status if st2b else None}）"
     assert st2b is not None and st2b.manual_start is False
+
+
+# ---------------------------------------------------------------------------
+# 6. GUI 任务强制无限轮（v2.13.2 语义自愈）
+# ---------------------------------------------------------------------------
+
+def test_gui_task_forced_infinite_on_load() -> None:
+    """管理器加载 tasks.json 时，GUI 任务的 max_turns 被强制修正为 0（无限）。
+
+    用户要求所有子任务无限轮（由用户停止/删除才终止），杜绝旧数据或外部
+    写入把 GUI 任务设成有限轮导致「悄悄跑到 N 轮自动停止」。
+    """
+    import json
+    from task_runner import TaskRunner
+
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "runner_logs").mkdir(parents=True)
+    data = {
+        "schema_version": 1, "manager_version": "1.6.0",
+        "tasks": [
+            {"task_id": "G1", "name": "gui有限", "topic": "t", "mode": "debate",
+             "max_turns": 10, "managed_by": "gui", "permanent": True, "auto_start": True},
+            {"task_id": "G2", "name": "gui无限", "topic": "t", "mode": "brainstorm",
+             "max_turns": 0, "managed_by": "gui", "permanent": True, "auto_start": True},
+            {"task_id": "R1", "name": "cli有限", "topic": "t", "mode": "debate",
+             "max_turns": 5, "managed_by": "runner", "permanent": True, "auto_start": True},
+        ],
+        "states": [
+            {"task_id": "G1", "status": "running", "turns": 3, "total_tokens": 50},
+            {"task_id": "G2", "status": "running", "turns": 1, "total_tokens": 10},
+            {"task_id": "R1", "status": "stopped", "turns": 5, "total_tokens": 99},
+        ],
+    }
+    (tmp / "runner_logs" / "tasks.json").write_text(
+        json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    runner = TaskRunner(max_concurrent=2, auto_start=False, base_dir=tmp)
+    # GUI 任务 max_turns 全部修正为 0（无限）
+    assert runner._states["G1"].spec.max_turns == 0, "GUI 任务 max_turns 应被修正为 0"
+    assert runner._states["G2"].spec.max_turns == 0
+    # GUI 无限轮任务自动恢复（waiting + manual_start）
+    assert runner._states["G1"].status == "waiting"
+    assert runner._states["G1"].manual_start is True
+    # CLI（runner）任务保持有限轮语义，不强制修正
+    assert runner._states["R1"].spec.max_turns == 5, "CLI 任务有限轮语义不应被改变"
