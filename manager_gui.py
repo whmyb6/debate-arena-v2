@@ -137,6 +137,7 @@ from version import (  # noqa: E402
     manager_full_title,
     manager_version_string,
     get_data_root,
+    task_window_title,
 )
 
 # 数据根 = 源码时代码目录 / 打包时 exe 所在目录（保证 runner_logs/logs 在 exe 旁）
@@ -541,7 +542,8 @@ class ManagerWindow(QMainWindow):
         # 会话已在运行：优先前置已打开窗口，不重复拉起（避免双写同一会话）。
         if snap.get("status") in ("running", "waiting") and snap.get("pid"):
             pid = snap.get("pid")
-            if pid and _focus_v2_window(int(pid), new_title=snap["name"]):
+            # 前置时同步把窗口标题统一为「任务名 + 版本号」（v2.14.0）
+            if pid and _focus_v2_window(int(pid), new_title=task_window_title(snap["name"])):
                 self.statusBar().showMessage(
                     f"已前置 v2 窗口（{snap['name']}）", 4000)
                 return
@@ -616,7 +618,7 @@ class ManagerWindow(QMainWindow):
             if sdir is not None:
                 task_args += ["--resume", str(sdir)]
             if task_name:
-                task_args += ["--window-title", task_name]
+                task_args += ["--window-title", task_window_title(task_name)]
             if task_args:
                 import json as _json
                 env = dict(os.environ)
@@ -630,7 +632,7 @@ class ManagerWindow(QMainWindow):
             if sdir is not None:
                 cmd += ["--resume", str(sdir)]
             if task_name:
-                cmd += ["--window-title", task_name]
+                cmd += ["--window-title", task_window_title(task_name)]
         try:
             try:
                 proc = subprocess.Popen(

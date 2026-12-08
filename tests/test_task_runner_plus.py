@@ -175,6 +175,35 @@ class TaskRunnerTasksTest(unittest.TestCase):
         self.assertIn("--window-title", joined)
         self.assertIn("具身智能", joined)
 
+    def test_spawn_command_window_title_has_version(self) -> None:
+        """v2.14.0：gui 子任务 --window-title 携带版本号（任务名 + vX.Y.Z）。"""
+        from version import VERSION
+        from task_runner import TaskSpec, TaskState
+        st = TaskState(
+            spec=TaskSpec(task_id="g2", name="开发全新的AI智能体应用系统",
+                          topic="开发全新的AI智能体应用系统",
+                          managed_by="gui", mode="devteam"),
+            status="waiting", log_dir=Path(self.tmp) / "g2",
+        )
+        cmd = self.runner._spawn_command(st)
+        # 找到 --window-title 后一个参数
+        try:
+            i = cmd.index("--window-title")
+            title = cmd[i + 1]
+        except (ValueError, IndexError):
+            self.fail("spawn 命令缺少 --window-title")
+        self.assertEqual(title, f"开发全新的AI智能体应用系统 v{VERSION}")
+        self.assertIn(" v", title)  # 含版本号分隔
+
+    def test_task_window_title_helper(self) -> None:
+        """version.task_window_title 统一生成「任务名 + v版本」标题。"""
+        from version import VERSION, task_window_title
+        self.assertEqual(
+            task_window_title("测试任务"),
+            f"测试任务 v{VERSION}",
+        )
+        self.assertTrue(task_window_title("").startswith("三人博弈"))
+
     def test_poll_once_converges_stale_running(self) -> None:
         """R5：poll_once 把进程已死的 running 任务收敛为 stopped。"""
         from task_runner import TaskSpec, TaskState

@@ -180,7 +180,18 @@ APP_NAME = "大模型对话博弈系统 v2"
 #     app/agents/root_cause_analyzer.py、app/memory/memory_store.py、
 #     data/labeled_tickets.json、tests/*.py 全部正确落盘 + git 17 条按轮提交。
 #     测试 86/86 + 离屏 42/42  # 2026-12-08 bump
-VERSION = "2.14.0"
+# v2.14.1 子任务窗口标题增加版本号：
+#   · 新增 version.task_window_title()：任务名 →「任务名 vX.Y.Z」
+#     （如「开发全新的AI智能体应用系统 v2.14.0」）；
+#   · task_runner._spawn_command / manager_gui._open_v2_gui 的
+#     --window-title 统一走 task_window_title；双击前置 _focus_v2_window
+#     的 new_title 同步带版本号——三个入口的窗口标题格式一致；
+#   · 默认（非子任务）窗口标题不变（仍含品牌+版本）；
+#     子任务标题无品牌前缀，管理器 PID 树匹配优先不依赖标题特征，
+#     兜底匹配（含「大模型对话博弈系统/三人博弈」）仅作极端 fallback；
+#   · 新增测试 2 项（spawn 命令 window-title 带版本 / helper 函数）。
+#     测试 88/88 + 离屏 42/42  # 2026-12-08 bump
+VERSION = "2.14.1"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -270,6 +281,26 @@ def manager_full_title() -> str:
     return f"三人博弈 · 多任务管理器 {manager_version_string()}"
 
 
+def task_window_title(task_name: str) -> str:
+    """子任务窗口标题：任务名 + 主程序版本号。
+
+    格式「任务名 v2.14.0」（如「开发全新的AI智能体应用系统 v2.14.0」），
+    供 --window-title / 双击前置改名统一使用，保证：
+    - 窗口标题一眼可辨运行的主程序版本；
+    - 多个同名子任务（不同版本程序）可区分；
+    - PID 精确匹配不受影响（该路径标题可任意）。
+
+    ⚠️ 注意：子任务窗口标题不再含「大模型对话博弈系统」品牌前缀，
+    管理器 _focus_v2_window 的**标题兜底**段（按品牌前缀找窗口）将无法
+    识别此类窗口——但 PID 树匹配是首段且总能命中（子进程父子关系完整），
+    兜底仅作极端 fallback，风险可接受。
+    """
+    name = (task_name or "").strip()
+    if not name:
+        return f"三人博弈 v{VERSION}"
+    return f"{name} v{VERSION}"
+
+
 def bump_manager(segment: str = "patch") -> str:
     """按规则生成下一个管理器版本号字符串（不写入本文件，仅提示）。"""
     mj, mn, pt = MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH
@@ -325,6 +356,7 @@ __all__ = [
     "TASKS_SCHEMA_VERSION",
     "manager_version_string",
     "manager_full_title",
+    "task_window_title",
     "bump_manager",
     "get_data_root",
 ]

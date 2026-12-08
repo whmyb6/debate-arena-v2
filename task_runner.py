@@ -24,7 +24,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from version import MANAGER_VERSION, TASKS_SCHEMA_VERSION, get_data_root  # noqa: E402
+from version import (  # noqa: E402
+    MANAGER_VERSION,
+    TASKS_SCHEMA_VERSION,
+    get_data_root,
+    task_window_title,
+)
 
 # 项目根 = 数据根（源码模式=代码目录；exe 打包模式=exe 所在目录）。
 # 所有运行数据（runner_logs/tasks.json/logs）都落在数据根下，
@@ -1066,7 +1071,8 @@ class TaskRunner:
                 "--config", str(cfg_path := self._ensure_task_config(st)),
                 "--topic", st.spec.topic,
                 "--mode", st.spec.mode,
-                "--window-title", st.spec.name,
+                # 窗口标题 = 任务名 + 版本号（v2.14.0 起：一眼可辨运行版本）
+                "--window-title", task_window_title(st.spec.name),
             ]
             resume_sess = self._latest_gui_session(st.log_dir)
             if resume_sess is not None:
