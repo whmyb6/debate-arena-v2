@@ -168,7 +168,7 @@ class TaskRunner:
     """管理多个子任务的调度器。
 
     用法：
-        runner = TaskRunner(max_concurrent=3)
+        runner = TaskRunner(max_concurrent=-1)  # -1 = 不限制；N = 同时最多 N 个任务
         runner.start()                     # 启动调度线程（后台守护）
         runner.adopt_existing()            # （可选）把正在运行的 v2 主会话纳管进来
         task = runner.add_task(name, topic, mode, max_turns)
@@ -178,9 +178,11 @@ class TaskRunner:
         runner.shutdown()                  # 停止所有受管子任务
     """
 
-    def __init__(self, max_concurrent: int = 2, *, auto_start: bool = True,
+    def __init__(self, max_concurrent: int = -1, *, auto_start: bool = True,
                  base_dir: Path | str | None = None) -> None:
-        self.max_concurrent = max(1, int(max_concurrent))
+        # 最大任务数（同时运行的任务上限）：-1/0 = 不限制（无穷）。
+        # 正数 = 同时最多 N 个子任务并发。
+        self.max_concurrent = self._normalize_concurrent(max_concurrent)
         self._lock = threading.RLock()
         self._states: dict[str, TaskState] = {}
         self._running_count = 0              # 当前由本模块启动并在运行的进程数
@@ -191,6 +193,13 @@ class TaskRunner:
         # 调度心跳（外部监控判断调度线程是否停摆）
         self._last_beat = time.time()
         self._last_beat_write = 0.0
+
+        # v2.14.2：默认大模型配置模板（首个被拉起子任务的实际 A/B/C 配置）。
+        # 用户只需在第一个子任务里填一次 base_url/api_key/model，
+        # 后续角色与新建子任务都继承该模板，减少重复输入。
+        # 结构：{"speaker_a": {...}, "speaker_b": {...}, "speaker_c": {...}}
+        # 持久化到 tasks.json（模板键），重启后保留。
+        self._model_template: dict | None = None
 
         # R9：base_dir 可注入（测试用临时目录，生产默认 PROJECT_DIR）
         self._base_dir = Path(base_dir) if base_dir else PROJECT_DIR
@@ -211,6 +220,10 @@ class TaskRunner:
             tasks_file = self._tasks_file
             if tasks_file.exists():
                 data = json.loads(tasks_file.read_text(encoding="utf-8"))
+                # ---- v2.14.2：恢复默认大模型模板 ----
+                if isinstance(data.get("model_template"), dict) and \
+                        data.get("model_template"):
+                    self._model_template = data["model_template"]
                 # ---- 版本控制校验 ----
                 file_schema = int(data.get("schema_version", 1))  # 旧文件无该字段→v1
                 file_mgr = str(data.get("manager_version", "?"))
@@ -305,6 +318,7 @@ class TaskRunner:
                 # manager_version 记录由哪个管理器版本写入（便于排查）。
                 "manager_version": MANAGER_VERSION,
                 "schema_version": TASKS_SCHEMA_VERSION,
+                "model_template": self._model_template,  # v2.14.2 默认大模型模板
                 "tasks": [st.spec.to_dict() for st in self._states.values()],
                 "states": [
                     {
@@ -340,12 +354,34 @@ class TaskRunner:
     # ------------------------------------------------------------------
     # 配置
     # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_concurrent(n: int) -> int:
+        """规整最大任务数：-1/0/None → -1（不限制）；正数 → 至少 1。"""
+        v = int(n or -1)
+        return -1 if v <= 0 else v
+
+    @property
+    def unlimited_concurrent(self) -> bool:
+        """是否不限制并发（最大任务数 = -1）。"""
+        return self.max_concurrent <= 0
+
+    def _concurrent_full(self) -> bool:
+        """并发闸是否已满（达到最大任务数）。"""
+        return (not self.unlimited_concurrent
+                and self._running_count >= self.max_concurrent)
+
     def set_max_concurrent(self, n: int) -> None:
-        """动态调整并发数。只影响「未启动」的排队任务，不打断运行中的任务。"""
+        """动态调整最大任务数。只影响「未启动」的排队任务，不打断运行中的任务。
+
+        -1/0 = 不限制（无穷）；正数 = 同时最多 N 个任务。
+        """
         with self._lock:
-            self.max_concurrent = max(1, int(n))
+            self.max_concurrent = self._normalize_concurrent(n)
             self._wake.set()
-        self._logger.info("最大并发调整为 %d", self.max_concurrent)
+        if self.unlimited_concurrent:
+            self._logger.info("最大任务数调整为不限制（-1）")
+        else:
+            self._logger.info("最大任务数调整为 %d", self.max_concurrent)
 
     # ------------------------------------------------------------------
     # 任务增删（runner 管理）
@@ -803,7 +839,9 @@ class TaskRunner:
         self._sched_thread = threading.Thread(target=self._scheduler_loop, daemon=True,
                                               name="task-runner-scheduler")
         self._sched_thread.start()
-        self._logger.info("任务调度线程已启动（并发上限=%s）", self.max_concurrent)
+        self._logger.info(
+            "任务调度线程已启动（最大任务数=%s）",
+            "不限" if self.unlimited_concurrent else self.max_concurrent)
 
     def _run_pending(self) -> None:
         """把「用户手动请求启动」的 waiting 任务拉起（保留 start_task 兼容路径）。
@@ -816,7 +854,7 @@ class TaskRunner:
             candidates = [st for st in self._states.values() if st.status == "waiting"]
         for st in candidates:
             with self._lock:
-                if self._running_count >= self.max_concurrent:
+                if self._concurrent_full():
                     break
                 if st.status != "waiting":
                     continue
@@ -953,8 +991,10 @@ class TaskRunner:
     def _ensure_task_config(self, st: TaskState) -> Path:
         """为 gui 子任务生成/复用独立配置文件（R6 会话隔离）。
 
-        逻辑：把全局 config.json 复制到 <log_dir>/config.json，
-        并覆盖 topic/mode 为任务值；不存在/已过期时重建。
+        逻辑：
+        1. 从「默认大模型模板」（首个被拉起子任务的实际 A/B/C 配置）继承
+           模型配置；模板未建立时回退全局 config.json（并顺带建立模板）；
+        2. 覆盖 topic/mode 为任务值；不存在/已过期时重建。
         返回配置文件路径（父目录由 _run_pending 确保已创建）。
         """
         if st.log_dir is None:
@@ -966,6 +1006,23 @@ class TaskRunner:
             from config import load_config, save_config
             from models import DebateMode
             base = load_config()
+            # v2.14.2：模板继承——若已有首个任务的模型模板，用它覆盖 A/B/C
+            # 三方 base_url/model（api_key 天然随全局 secrets.dat 共享，模板
+            # 不落密钥，防止把掩码 *** 覆盖回真实 key）。
+            tmpl = self._model_template
+            if tmpl:
+                for attr in ("speaker_a", "speaker_b", "speaker_c"):
+                    t = tmpl.get(attr) or {}
+                    sc = getattr(base, attr)
+                    if t.get("base_url"):
+                        sc.base_url = t["base_url"]
+                    if t.get("model"):
+                        sc.model = t["model"]
+            else:
+                # 模板尚未建立：本任务是「首个被拉起子任务」候选，
+                # 生成配置后立即捕获模板（首个任务的实际 A/B/C 配置）。
+                # 注意先捕获再存参，保证首个任务也拿到它自己的配置。
+                self._capture_model_template(st)
             base.topic = st.spec.topic or base.topic
             if st.spec.mode:
                 try:
@@ -976,6 +1033,64 @@ class TaskRunner:
         except Exception as e:  # noqa: BLE001
             self._logger.warning("生成子任务独立配置失败（回退全局 config.json）: %s", e)
         return cfg_path
+
+    def _capture_model_template(self, st: TaskState) -> None:
+        """从任务配置捕获「默认大模型模板」（仅首个被拉起子任务触发）。
+
+        首个被拉起子任务（模板尚未建立时）把它实际生效的 A/B/C
+        base_url/model 记为模板，供后续所有新角色/新建子任务继承，
+        实现「填一次、后续全继承」。
+
+        仅捕获**非空**模型配置；全空配置（如 exe 缺 config.json 的旧缺陷场景）
+        不建立模板，避免把空配置当模板扩散。
+
+        为什么不存 api_key：
+        - 子任务独立 config 中 api_key 是脱敏掩码（***），真实密钥统一从
+          全局 secrets.dat 还原（config.load_config 行为）；
+        - 模板若存掩码再覆盖回目标配置，会把真实 key 覆盖成 ***（破坏性）；
+        - 模板若存明文，则把密钥落进 tasks.json（泄漏）。
+        因此模板只继承 base_url/model，api_key 天然随 secrets.dat 全局共享。
+        """
+        if self._model_template is not None:
+            return  # 模板已建立
+        try:
+            from config import load_config
+            cfg = load_config()  # 全局配置（含 secrets 还原的真实 api_key）
+            # 实际生效配置以该任务的独立 config 为准（用户可能只在该任务里改
+            # base_url/model；api_key 已由 load_config 从 secrets.dat 还原）。
+            if st.log_dir is not None:
+                p = Path(st.log_dir) / "config.json"
+                if p.exists():
+                    try:
+                        eff = load_config(p)
+                        for attr in ("speaker_a", "speaker_b", "speaker_c"):
+                            sc = getattr(eff, attr)
+                            g = getattr(cfg, attr)
+                            if sc.base_url:
+                                g.base_url = sc.base_url
+                            if sc.model:
+                                g.model = sc.model
+                    except Exception:
+                        pass
+            tmpl: dict = {}
+            for attr in ("speaker_a", "speaker_b", "speaker_c"):
+                sc = getattr(cfg, attr)
+                if not sc.base_url or not sc.model:
+                    return  # 任一角色未配置 → 不建模板（避免半成品模板）
+                tmpl[attr] = {
+                    "base_url": sc.base_url,
+                    "model": sc.model,
+                }
+            self._model_template = tmpl
+            self._save_tasks()
+            self._logger.info(
+                "已建立默认大模型模板（首个任务 %s）：A=%s/%s B=%s/%s C=%s/%s",
+                st.spec.task_id,
+                tmpl["speaker_a"]["model"], tmpl["speaker_a"]["base_url"],
+                tmpl["speaker_b"]["model"], tmpl["speaker_b"]["base_url"],
+                tmpl["speaker_c"]["model"], tmpl["speaker_c"]["base_url"])
+        except Exception as e:  # noqa: BLE001
+            self._logger.warning("捕获模型模板失败: %s", e)
 
     def _child_entry_gui(self) -> list[str] | None:
         """gui 子任务的可执行入口。
@@ -1350,15 +1465,16 @@ class TaskRunner:
                 return False
             if st.status == "running" and st.pid and self._pid_alive_batch([int(st.pid)]):
                 return True  # 已在运行，幂等
-            if self._running_count >= self.max_concurrent:
+            if self._concurrent_full():
                 # 并发闸已满：排队等待（不占槽），由 _run_pending 后续拉起
                 st.status = "waiting"
                 st.manual_start = True
                 st.error = None
                 self._save_tasks()
                 self._logger.info(
-                    "任务 %s 并发闸已满（%d/%d），排队等待拉起",
-                    task_id, self._running_count, self.max_concurrent)
+                    "任务 %s 最大任务数已满（%d/%s），排队等待拉起",
+                    task_id, self._running_count,
+                    "不限" if self.unlimited_concurrent else self.max_concurrent)
                 return False
             st.status = "running"
             st.manual_start = False
@@ -1790,7 +1906,7 @@ class TaskRunner:
 def main() -> int:  # 命令行自检用
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(levelname)s] %(message)s")
-    runner = TaskRunner(max_concurrent=2)
+    runner = TaskRunner(max_concurrent=-1)
     # 先纳管现有 v2（存在则显示），再跑自检任务
     adopted = runner.adopt_existing()
     if adopted:

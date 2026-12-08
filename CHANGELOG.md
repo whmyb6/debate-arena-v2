@@ -6,6 +6,37 @@
 
 ---
 
+## v2.14.2（2026-12-08）— 最大任务数（默认不限） + 默认大模型配置模板
+
+### 变更
+- **「最大并发」→「最大任务数」**：语义从并发上限改为同时运行的任务
+  上限，**默认 -1 = 不限**（原来默认 2，第三个任务创建后莫名排队等待，
+  用户需手动调大才知道原因）；设为 N 时第 N+1 个任务显示「等待」，
+  有空位自动拉起
+  - `TaskRunner(max_concurrent=-1)`：`-1/0/None → -1`（`_normalize_concurrent`），
+    新增 `unlimited_concurrent` / `_concurrent_full()` 属性统一闸判断
+  - 管理器 GUI 旋钮范围 `-1~8`，`-1` 显示「不限」，tooltip 说明排队语义；
+    状态栏区分「最大任务数已设为不限（-1）/ N」
+- **默认大模型配置模板**：新建第一个子任务并启动后，其实际 A/B/C 三方
+  `base_url` / `model` 被记为模板（持久化到 `tasks.json.model_template`，
+  管理器重启后保留）；后续角色与新建子任务自动继承该模板——
+  **用户只需在第一个子任务填一次大模型配置**，其余任务零重复输入
+  - `_capture_model_template`：首个被拉起子任务触发捕获；
+    `_ensure_task_config` 模板存在时覆盖 A/B/C base_url/model
+  - 模板**只继承 base_url/model，不落 api_key**：子任务独立 config 中
+    api_key 是脱敏掩码（`***`），真实密钥统一由全局 `secrets.dat`（DPAPI）
+    还原，模板若带 key 会把真实 key 覆盖成掩码或明文落盘泄漏
+  - 全空配置（旧 exe 缺 config.json 的缺陷场景）不建立半成品模板
+- **修复 exe 打包模式配置路径 bug**：`config.py.ROOT` 在 PyInstaller 打包后
+  指向 `_MEI` 临时解压目录（无 config.json）→ `load_config()` 返回空配置 →
+  子任务配置被清空；`_resolve_root()` frozen 时改走
+  `version.get_data_root()`（exe 所在目录），源码模式不变
+- **测试**：新增 `tests/test_v2_142.py` 9 项（默认不限 / 规整函数 / 闸边界 /
+  不限模式并发拉起两个任务 / 首任务捕获 / 空配置不建模板 / 次任务继承 /
+  tasks.json 持久化与恢复 / 密钥不污染）；全量 pytest 97/97 + 离屏 42/42
+
+---
+
 ## v2.14.1（2026-12-08）— 子任务窗口标题增加版本号
 
 ### 变更

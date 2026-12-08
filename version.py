@@ -191,7 +191,20 @@ APP_NAME = "大模型对话博弈系统 v2"
 #     兜底匹配（含「大模型对话博弈系统/三人博弈」）仅作极端 fallback；
 #   · 新增测试 2 项（spawn 命令 window-title 带版本 / helper 函数）。
 #     测试 88/88 + 离屏 42/42  # 2026-12-08 bump
-VERSION = "2.14.1"
+# v2.14.2 最大任务数（默认不限）+ 默认大模型配置模板：
+#   · 管理器的「最大并发」改名「最大任务数」，语义=同时运行的任务上限，
+#     默认 -1（不限，创建多少跑多少）；设为 N 时第 N+1 个任务排队等待，
+#     有空位自动拉起（原默认 2 常让第三个任务莫名排队）；
+#   · 默认大模型模板：首个被拉起子任务的实际 A/B/C base_url/model 被记为
+#     模板（持久化 tasks.json.model_template），后续角色与新建子任务自动
+#     继承——用户只需在第一个子任务填一次大模型配置，减少重复输入；
+#   · 模板只继承 base_url/model，不落 api_key（防掩码污染/明文泄漏），
+#     密钥继续走全局 secrets.dat DPAPI 还原；
+#   · 修复 exe 打包模式 config.py ROOT 指向 _MEI 临时解压目录导致
+#     load_config 返回空配置的 bug（frozen 时改走 get_data_root()）；
+#   · GUI 并发旋钮范围 -1~8，-1 显示「不限」，状态栏区分语义。
+#     测试 97/97 + 离屏 42/42  # 2026-12-08 bump
+VERSION = "2.14.2"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
@@ -242,7 +255,12 @@ VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."
 #   - GUI 移除「停止选中」按钮  # 2026-12-05 bump
 # v1.6 管理器界面中文化：表格状态列/模式列显示中文、列头「令牌数」、
 #   状态栏通报状态/令牌中文（运行中/等待/已完成/失败/已停止）  # 2026-12-05 bump
-MANAGER_VERSION = "1.6.0"
+# v1.6.1（2026-12-08，v2.14.2 管理器侧）：
+#   - 「最大并发」→「最大任务数」，默认 -1（不限），QSpinBox 范围 -1~8，
+#     -1 显示「不限」；状态栏按语义通报
+#   - 首个子任务大模型配置记录为默认模板（tasks.json.model_template），
+#     管理器恢复后模板仍在，新建子任务自动继承  # 2026-12-08 bump
+MANAGER_VERSION = "1.6.1"
 MANAGER_VERSION_MAJOR, MANAGER_VERSION_MINOR, MANAGER_VERSION_PATCH = (
     int(p) for p in MANAGER_VERSION.split(".")
 )

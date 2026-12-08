@@ -21,7 +21,24 @@ from pathlib import Path
 
 from models import SessionConfig, SpeakerConfig, mask_secret
 
-ROOT = Path(__file__).resolve().parent
+
+def _resolve_root() -> Path:
+    """运行时数据根目录（兼容 exe 打包）。
+
+    - 源码/venv 模式：代码目录（__file__ 的父目录）；
+    - PyInstaller 打包模式：**exe 所在目录**（不是 _MEI 临时解压目录——
+      那里只有打包进去的内存文件，config.json 是运行期在 exe 旁创建的
+      真实文件，用户可直接编辑）。统一走 version.get_data_root()。
+    """
+    import sys as _sys
+    if getattr(_sys, "frozen", False):
+        # 延迟导入避免环形依赖（version 不依赖 config）
+        from version import get_data_root
+        return get_data_root()
+    return Path(__file__).resolve().parent
+
+
+ROOT = _resolve_root()
 CONFIG_PATH = ROOT / "config.json"
 SECRETS_PATH = ROOT / "secrets.dat"
 LOG_DIR = ROOT / "logs"

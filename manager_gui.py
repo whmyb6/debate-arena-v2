@@ -415,10 +415,14 @@ class ManagerWindow(QMainWindow):
         ver.setStyleSheet("color:#8a93a3; font-size:12px;")
         top.addWidget(ver)
         top.addStretch(1)
-        top.addWidget(QLabel("最大并发:"))
+        top.addWidget(QLabel("最大任务数:"))
         self.spin_concurrent = QSpinBox()
-        self.spin_concurrent.setRange(1, 8)
+        self.spin_concurrent.setRange(-1, 8)
+        self.spin_concurrent.setSpecialValueText("不限")
         self.spin_concurrent.setValue(runner.max_concurrent)
+        self.spin_concurrent.setToolTip(
+            "同时运行的任务上限：-1 = 不限（默认），创建多少任务就同时跑多少；\n"
+            "设为 N 时，第 N+1 个任务将排队等待（状态=等待），有空位自动拉起。")
         self.spin_concurrent.valueChanged.connect(self._on_concurrent_changed)
         top.addWidget(self.spin_concurrent)
         root.addLayout(top)
@@ -502,7 +506,10 @@ class ManagerWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _on_concurrent_changed(self, value: int) -> None:
         self.runner.set_max_concurrent(value)
-        self.statusBar().showMessage(f"最大并发已设为 {value}", 4000)
+        if value <= 0:
+            self.statusBar().showMessage("最大任务数已设为不限（-1）", 4000)
+        else:
+            self.statusBar().showMessage(f"最大任务数已设为 {value}", 4000)
 
     def _selected_task_ids(self) -> list[str]:
         sel = []
@@ -885,7 +892,7 @@ def run_manager() -> int:
             "多任务管理器已在运行（单实例）。\n已为你前置已有窗口，本实例退出。",
         )
         return 0
-    runner = TaskRunner(max_concurrent=2)
+    runner = TaskRunner(max_concurrent=-1)
     # 结构性改写：先把仍在独立运行的博弈进程重新纳管为 running（不自动拉起）
     n_run = runner.reconcile_running()
     if n_run:
