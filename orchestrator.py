@@ -147,6 +147,15 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
                 auto_commit=config.code_sink_auto_commit,
             )
 
+        #: devteam 执行沙箱（v2.14.3）：在 workspace 内真实跑
+        #: py_compile + pytest + git，把真实结果回填 E 下一轮与 F 判定，
+        #: 戳破"声称已实现/已测试"的虚假证据链。仅 devteam 模式启用。
+        self.exec_sandbox = None
+        if config.mode is DebateMode.DEVTEAM and config.exec_sandbox_enabled:
+            from exec_sandbox import ExecSandbox
+
+            self.exec_sandbox = ExecSandbox(self.session_dir / "workspace")
+
         self._state = RunState.IDLE
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -623,7 +632,12 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
             # devteam 代码落盘（v2.14.0）：B=E 开发工程师，解析其回答中的
             # 代码块写入会话目录 workspace/ 仓库并做本地 git 提交。落盘失败
             # 不阻断对弈（仅留日志与事件）。
-            self._code_sink_after_b(a, turn_index)
+            # v2.14.3：落盘+提交后触发**执行沙箱**（真实 py_compile/pytest/
+            # git），把真实验证结果回填 E 下一轮——返回值 changed_files 供
+            # 沙箱精准校验本轮新文件。
+            changed_files = self._code_sink_after_b(a, turn_index)
+            if self.is_devteam:
+                self._run_exec_sandbox(turn_index, changed_files=changed_files)
 
         # ---- 收尾判定 ----
         ok = bool(turn.question) and bool(turn.answer)
@@ -1096,20 +1110,22 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
         except Exception:
             pass
 
-    def _code_sink_after_b(self, b_text: str, turn_index: int) -> None:
+    def _code_sink_after_b(self, b_text: str, turn_index: int) -> list[str]:
         """devteam 代码落盘：解析 B（E 开发工程师）回答中的代码块并提交。
 
         - 仅 devteam 模式 + code_sink_enabled 时生效；
         - 落盘/提交失败不阻断对弈（留日志与事件后继续）；
-        - 事件类型 code_sink_files / code_sink_dropped / code_sink_commit。
+        - 事件类型 code_sink_files / code_sink_dropped / code_sink_commit；
+        - 返回本轮实际落盘的相对路径列表（供执行沙箱精准校验）。
         """
         cs = self.code_sink
         if cs is None or turn_index <= 0:
-            return
+            return []
         try:
             files = cs.process_b_output(b_text, turn=turn_index)
             if not files:
-                return
+                return []
+            changed = [f.rel_path for f in files]
             # 事件留痕：本次落盘文件清单（供界面展示/审计）
             self.journal.log_event(
                 "code_sink_files",
@@ -1136,10 +1152,54 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
                         "turn": turn_index,
                         "count": len(files),
                     })
+            return changed
         except Exception:  # noqa: BLE001  落盘异常绝不阻断主流程
             self.journal.log_event(
                 "code_sink_error", turn=turn_index,
                 error=getattr(self.code_sink, "_last_error", "") or "未知错误",
+            )
+            return []
+
+    def _run_exec_sandbox(self, turn_index: int, *, changed_files: list[str]) -> None:
+        """devteam 执行沙箱（v2.14.3）：真实验证本轮代码并回填上下文。
+
+        在 workspace 内执行 py_compile（本轮新文件）+ pytest（若存在
+        tests）+ git（提交状态），把生成的真实结果摘要注入 ctx，供
+        E 下一轮与 F 判定基于事实决策。失败不阻断主流程。
+        """
+        sb = self.exec_sandbox
+        if sb is None or turn_index <= 0:
+            return
+        try:
+            result = sb.run(turn=turn_index, changed_files=changed_files)
+            if not result.executed:
+                return
+            # 回填上下文：E 下一轮（及 F 判定）在 system 段看到真实结果
+            self.ctx.set_exec_result(result.summary_text)
+            # 事件留痕
+            self.journal.log_event(
+                "exec_sandbox",
+                turn=turn_index,
+                has_failure=result.has_failure,
+                py_ok=(result.py_compile or {}).get("ok", 0),
+                py_fail=(result.py_compile or {}).get("fail", 0),
+                pytest_ran=bool((result.pytest or {}).get("ran")),
+                pytest_passed=(result.pytest or {}).get("passed", 0),
+                pytest_failed=(result.pytest or {}).get("failed", 0),
+                elapsed=f"{result.elapsed:.1f}s",
+            )
+            self._emit("exec_sandbox", {
+                "turn": turn_index,
+                "has_failure": result.has_failure,
+                "py_ok": (result.py_compile or {}).get("ok", 0),
+                "py_fail": (result.py_compile or {}).get("fail", 0),
+                "pytest_passed": (result.pytest or {}).get("passed", 0),
+                "pytest_failed": (result.pytest or {}).get("failed", 0),
+                "summary": result.summary_text[:300],
+            })
+        except Exception as e:  # noqa: BLE001  沙箱异常绝不阻断主流程
+            self.journal.log_event(
+                "exec_sandbox_error", turn=turn_index, error=str(e),
             )
 
     def _keyword_drift_detected(self) -> bool:

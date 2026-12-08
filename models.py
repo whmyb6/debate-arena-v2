@@ -312,6 +312,10 @@ class SessionConfig:
     #: code_sink 自动提交开关（git add+commit，需本机 git 可用；
     #: 关闭时仅落盘不做版本控制）。
     code_sink_auto_commit: bool = True
+    #: devteam 执行沙箱开关（v2.14.3）：每轮 E 输出落盘后，在 workspace
+    #: 仓库内真实执行 py_compile + pytest + git，把"真实结果"回填 E 下一轮
+    #: 与 F 判定——戳破"声称已实现/已测试"的虚假证据链。
+    exec_sandbox_enabled: bool = True
 
     @property
     def is_devteam(self) -> bool:
@@ -346,6 +350,7 @@ class SessionConfig:
             "devteam_accept_interval": self.devteam_accept_interval,
             "code_sink_enabled": self.code_sink_enabled,
             "code_sink_auto_commit": self.code_sink_auto_commit,
+            "exec_sandbox_enabled": self.exec_sandbox_enabled,
         }
 
     @classmethod
@@ -395,6 +400,7 @@ class SessionConfig:
         cfg.code_sink_auto_commit = bool(
             data.get("code_sink_auto_commit", True)
         )
+        cfg.exec_sandbox_enabled = bool(data.get("exec_sandbox_enabled", True))
         return cfg
 
     def get_speaker(self, speaker: Speaker) -> SpeakerConfig:

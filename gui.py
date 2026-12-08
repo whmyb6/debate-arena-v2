@@ -581,6 +581,19 @@ class SettingsDialog(QDialog):
         sw2.addStretch(1)
         gf.addRow("", sw2)
 
+        # devteam 执行沙箱（v2.14.3）：E 输出落盘后真实跑 py_compile +
+        # pytest + git，把真实结果回填 E 下一轮（戳破"声称已实现/已测试"）。
+        sw3 = QHBoxLayout()
+        self.chk_exec_sandbox = QCheckBox("执行沙箱(真跑pytest)")
+        self.chk_exec_sandbox.setChecked(True)
+        self.chk_exec_sandbox.setToolTip(
+            "每轮 E 代码落盘后，在 workspace 内真实执行 py_compile + pytest +"
+            " git，把真实结果注入 E 下一轮与 F 判定——E 无法再仅靠文字"
+            "「声称已实现/已测试」通过验收。仅 devteam 模式生效。")
+        sw3.addWidget(self.chk_exec_sandbox)
+        sw3.addStretch(1)
+        gf.addRow("", sw3)
+
         # 进阶字段（UI 展示但不可直接编辑，防误操作覆盖已调好的值）
         adv = QLabel(
             f"进阶：上下文预算 {cfg.context_budget_chars:,} 字符 · "
@@ -644,6 +657,7 @@ class SettingsDialog(QDialog):
         self.chk_raw.setChecked(cfg.log_raw_response)
         self.chk_code_sink.setChecked(cfg.code_sink_enabled)
         self.chk_code_sink_commit.setChecked(cfg.code_sink_auto_commit)
+        self.chk_exec_sandbox.setChecked(cfg.exec_sandbox_enabled)
         self._on_mode_changed(self.mode_select.currentIndex())
 
     def collect_config(self) -> SessionConfig:
@@ -671,6 +685,7 @@ class SettingsDialog(QDialog):
         cfg.log_raw_response = self.chk_raw.isChecked()
         cfg.code_sink_enabled = self.chk_code_sink.isChecked()
         cfg.code_sink_auto_commit = self.chk_code_sink_commit.isChecked()
+        cfg.exec_sandbox_enabled = self.chk_exec_sandbox.isChecked()
         return cfg
 
 
@@ -1657,6 +1672,26 @@ class MainWindow(QMainWindow):
         elif event_type == "code_sink_commit":
             self.status.showMessage(
                 f"已提交代码版本：第{payload.get('turn', '?')}轮 {payload.get('count', 0)} 个文件"
+            )
+        elif event_type == "exec_sandbox":
+            # devteam 执行沙箱事件（v2.14.3）：真实 pytest/py_compile 结果
+            pf = payload.get("pytest_passed", 0)
+            pfail = payload.get("pytest_failed", 0)
+            ce = payload.get("py_fail", 0)
+            ok = not payload.get("has_failure")
+            turn = payload.get("turn", "?")
+            if ok:
+                self._append_system(
+                    f"🧪 真实验证（第{turn}轮）：py_compile ✓ · pytest {pf} 通过"
+                    + (f" {pfail} 失败" if pfail else "")
+                )
+            else:
+                self._append_system(
+                    f"🧪 真实验证（第{turn}轮）：**发现失败** → pytest {pf}通过/"
+                    f"{pfail}失败，py_compile {ce} 处语法错误；已回填 E 下一轮"
+                )
+            self.status.showMessage(
+                f"沙箱验证（第{turn}轮）：py_compile 失败{ce} · pytest {pf}通过/{pfail}失败"
             )
         elif event_type == "judge":
             # C 判定到达：流式文本落定为正式判定

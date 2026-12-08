@@ -138,6 +138,11 @@ class OrchestratorPersistMixin:
                         enabled=resolved.code_sink_enabled,
                         auto_commit=resolved.code_sink_auto_commit,
                     )
+                # v2.14.3：重建执行沙箱（复用同一 workspace，真实验证继续生效）。
+                if inst.exec_sandbox is not None:
+                    from exec_sandbox import ExecSandbox
+
+                    inst.exec_sandbox = ExecSandbox(sdir / "workspace")
             except OSError:
                 # 目录不可写时回退到新会话目录（快照已无法续写）
                 pass

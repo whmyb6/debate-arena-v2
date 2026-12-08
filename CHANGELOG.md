@@ -6,6 +6,47 @@
 
 ---
 
+## v2.14.3（2026-12-08）— devteam 真实执行沙箱（真跑 pytest/git）
+
+### 背景
+评估审计发现 code_sink 的 **P0 缺陷**：落盘≠可运行。生产会话中
+`app/agents/duplicate_detector.py`、`app/orchestrator/multi_agent_processor.py`
+是 `await` 在函数外的残缺片段（E 输出「改动片段」而非完整文件），但 D/F
+只能依据 E 的「声称已实现/已测试」评估——虚假证据链无法戳破。
+
+### 变更
+- **新增 `exec_sandbox.py` 执行沙箱**：E 代码落盘 + git 提交后，在
+  workspace 仓库内**真实执行**：
+  - `py_compile`：本轮落盘的 .py 逐个语法校验（无 changed_files 时扫描
+    全库，上限 500 个）；
+  - `pytest`：存在 tests/ 时运行（固定白名单参数 `-q --no-header -p
+    no:cacheprovider --maxfail=20`，不接收 E 提供的任何参数），解析
+    通过/失败数；
+  - `git status --short + log -1`：验证 code_sink 提交真实生效、工作区
+    是否干净
+- **安全设计**：命令白名单（仅上述三类）；工作目录限定 workspace 内；
+  单命令超时 60s（超时 kill 进程树）；每类输出截断 4000 字符；pytest
+  不安装包/不发网络请求
+- **真实结果回填**：`ctx.set_exec_result()` 把沙箱摘要注入 `build_messages`
+  的 system 段【真实验证结果（执行沙箱，非模型声称）】块（**仅 devteam
+  模式**）——E 下一轮与 F 判定都看到 pytest 通过数/语法错误明细，E 必须
+  基于事实修复，不能只写「已修复」
+- **orchestrator 接入**：`_code_sink_after_b` 返回 changed_files →
+  `_run_exec_sandbox` 触发验证 → journal `exec_sandbox` 事件 + GUI 状态栏
+  「沙箱验证：py_compile 失败 N · pytest M通过/K失败」；异常不阻断对弈
+- **配置**：`SessionConfig.exec_sandbox_enabled`（默认开，仅 devteam）；
+  GUI 设置窗口「执行沙箱(真跑pytest)」开关；旧快照兼容补默认
+- **断点恢复**：`resume_from_state` 重建 sandbox 复用原 workspace
+- **测试**：新增 `tests/test_exec_sandbox.py` 11 项（好/坏 py 编译、pytest
+  运行/跳过/失败、git 未初始化、summary 证据、禁用跳过、配置序列化与
+  兼容、ctx 注入仅 devteam、orchestrator 创建）；全量 pytest 108/108 +
+  离屏 42/42
+- **实战验证**：在真实生产 workspace 上运行沙箱，**精确捕获**评估报告的
+  2 个残缺文件（await 在函数外）→ has_failure=True → E 将被迫基于真实
+  结果修复
+
+---
+
 ## v2.14.2（2026-12-08）— 最大任务数（默认不限） + 默认大模型配置模板
 
 ### 变更

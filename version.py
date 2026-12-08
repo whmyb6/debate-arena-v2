@@ -204,7 +204,20 @@ APP_NAME = "大模型对话博弈系统 v2"
 #     load_config 返回空配置的 bug（frozen 时改走 get_data_root()）；
 #   · GUI 并发旋钮范围 -1~8，-1 显示「不限」，状态栏区分语义。
 #     测试 97/97 + 离屏 42/42  # 2026-12-08 bump
-VERSION = "2.14.2"
+# v2.14.3 devteam 真实执行沙箱（exec_sandbox）：
+#   · 新增 exec_sandbox.py：E 代码落盘后在 workspace 内**真实执行**
+#     py_compile（本轮新 .py 语法校验）+ pytest（存在 tests/ 则运行）+
+#     git（提交状态），白名单命令/工作目录限定/单命令超时(60s)/输出截断；
+#   · 真实结果经 ctx.set_exec_result 注入 E 下一轮与 F 判定的 system 段
+#     （【真实验证结果（执行沙箱，非模型声称）】块），E 必须基于 pytest
+#     通过数/语法错误修复，不能只写「已修复」——戳破虚假证据链；
+#   · 修复评估 P0：生产审计发现的残缺文件（duplicate_detector.py /
+#     multi_agent_processor.py，await 在函数外）被沙箱精确捕获；
+#   · SessionConfig + exec_sandbox_enabled（默认开，仅 devteam）；
+#     GUI 设置窗口「执行沙箱(真跑pytest)」开关 + 事件通报；
+#     resume_from_state 重建沙箱复用原 workspace。
+#     测试 108/108 + 离屏 42/42  # 2026-12-08 bump
+VERSION = "2.14.3"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------

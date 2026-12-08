@@ -56,6 +56,11 @@ class ConversationContext:
         self.c_anchor_enabled: bool = True
         #: C 最近一次提醒文本（judicator 写入）
         self._c_reminder: str = ""
+        #: 执行沙箱最近一次真实验证结果（v2.14.3，exec_sandbox 写入）。
+        #: 仅 devteam 模式注入 build_messages 的 system 段，让 A/B/C 三方
+        #: （尤其 E 开发工程师）基于「真实 pytest / py_compile 结果」决策，
+        #: 而非依赖模型的"声称已测试"。
+        self._exec_result: str = ""
         #: 运行模式（对抗辩论 / 头脑风暴）
         self.mode: DebateMode = DebateMode.DEBATE
         #: 增量字符数缓存（v2 评估 P1-9）：与本轮失败状态对齐，
@@ -101,6 +106,16 @@ class ConversationContext:
         """注入 C 最近一次监查提醒（judicator 在每次评估后调用）。"""
         with self._lock:
             self._c_reminder = (reminder or "").strip()
+
+    def set_exec_result(self, summary_text: str) -> None:
+        """注入执行沙箱最近一次真实验证结果（devteam，orchestrator 调用）。
+
+        summary_text 为 exec_sandbox 生成的简洁结论（失败文件清单/
+        pytest 通过数等）。写入后，下一次 build_messages 的 system 段
+        会出现【真实验证结果】块，供 E 基于事实修复。
+        """
+        with self._lock:
+            self._exec_result = (summary_text or "").strip()
 
     def set_c_anchor_enabled(self, enabled: bool) -> None:
         with self._lock:
@@ -334,6 +349,19 @@ class ConversationContext:
                     f"{sys_text}\n\n【长期记忆与监查】\n{memory_view.strip()}"
                     if sys_text
                     else memory_view.strip()
+                )
+
+            # devteam 执行沙箱结果（v2.14.3）：注入最近一次真实验证输出，
+            # 让 E 必须基于真实 pytest/py_compile 结果修复，而非"声称完成"。
+            if self._exec_result and self.mode is DebateMode.DEVTEAM:
+                exec_block = (
+                    f"【真实验证结果（执行沙箱，非模型声称）】\n"
+                    f"{self._exec_result}"
+                )
+                sys_text = (
+                    f"{sys_text}\n\n{exec_block}"
+                    if sys_text
+                    else exec_block
                 )
             if sys_text:
                 messages.append(ChatMessage(role="system", content=sys_text))
