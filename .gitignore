@@ -41,3 +41,7 @@ analysis_*.md.bak
 
 # ---- WorkBuddy 系统目录（不提交）----
 .workbuddy/
+
+# ---- 构建临时输出 ----
+dist_tmp/
+build_tmp/
