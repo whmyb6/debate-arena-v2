@@ -53,6 +53,14 @@ def main() -> int:
     d = sha256(OLD)
     print(f"[替换] dist/大模型三人博弈系统.exe ← dist_tmp 新 exe")
     print(f"[校验] sha256={d}")
+    # 配置迁移：若 dist/ 无 config.json/secrets.dat 而项目根有（历史源码模式
+    # 管理器留痕），复制过去，保证新 exe 管理器首次启动继承用户配置。
+    for fname in ("config.json", "secrets.dat"):
+        src = ROOT / fname
+        dst = ROOT / "dist" / fname
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+            print(f"[配置] {src.name} → dist/（继承历史配置）")
     print(f"[完成] 版本 v2.14.2 已部署。重新打开管理器即可生效。")
     return 0
 
