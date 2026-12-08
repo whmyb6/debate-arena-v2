@@ -153,7 +153,16 @@ APP_NAME = "大模型对话博弈系统 v2"
 #     修复 set_checkpoint 无调用点（功能死代码）；
 #   · 新增测试 4 项（bigram 过滤 / 冲突闭环 / 摘要真实轮号 / 恢复基准兼容）。
 #     测试 76/76 + 离屏 42/42  # 2026-12-07 bump
-VERSION = "2.13.3"
+# v2.13.4 修复「双击子任务产生第二个子任务」：
+#   · 双击 gui/runner/resumable 任务改为 task_runner.launch_independent 复用
+#     原 task_id 拉起（--resume 续跑原会话），不再 _open_v2_gui+adopt_running
+#     新建 legacy- 副本 —— 消除「管理器出现两个子任务、双击原任务却创建
+#     第二个任务」的缺陷；
+#   · adopt_running 幂等化：同一会话（legacy-<会话名>）已纳管时只更新 pid，
+#     不重复创建 adopted 任务（防历史版本双进程/双记录残留叠床架屋）；
+#   · 现场收敛：单一任务单一进程写同一会话，杜绝双写 events 损坏断点。
+#     测试 78/78 + 离屏 42/42  # 2026-12-08 bump
+VERSION = "2.13.4"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------

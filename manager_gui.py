@@ -519,6 +519,12 @@ class ManagerWindow(QMainWindow):
         - 已在运行：把已打开的 v2 窗口直接前置到前台（不重复拉起、避免双写）；
         - 未运行：以 resume/auto-start 拉起 v2 界面（有断点续跑，无断点新开）；
         - 目录缺失等错误在看 v2 窗口内自描述，manager 不拦截。
+
+        v2.13.4 修复：**gui 任务不再 adopt_running 新建 legacy- 任务**。
+        双击 gui 任务时走 launch_independent（task_runner 以原 task_id 拉起
+        --role game --resume 续跑原会话），复用原任务状态，杜绝「双击一次
+        产生第二个子任务 / 管理器里出现两个子任务」的缺陷。
+        adopted/legacy 任务仍走 _open_v2_gui（adopt 语义，纳管外部进程）。
         """
         rows = self.table.selectionModel().selectedRows()
         if not rows:
@@ -533,7 +539,7 @@ class ManagerWindow(QMainWindow):
             QMessageBox.information(self, "未找到", "该任务已不存在。")
             return
         # 会话已在运行：优先前置已打开窗口，不重复拉起（避免双写同一会话）。
-        if snap.get("status") == "running":
+        if snap.get("status") in ("running", "waiting") and snap.get("pid"):
             pid = snap.get("pid")
             if pid and _focus_v2_window(int(pid), new_title=snap["name"]):
                 self.statusBar().showMessage(
@@ -542,17 +548,34 @@ class ManagerWindow(QMainWindow):
             # 进程树已死/句柄过期：继续走下文的拉起逻辑（gui 任务可重启续跑）。
             self.statusBar().showMessage(
                 "会话标记为运行中但未找到窗口，尝试重新拉起。", 4000)
+
+        # v2.13.4：gui / runner / resumable 任务由 task_runner 统一拉起
+        # （_spawn_command 自动 --resume 续跑原会话 / 新会话 auto-start），
+        # 复用原 task_id，不产生第二个任务。
+        if snap.get("managed_by") in ("gui", "runner", "resumable"):
+            self.statusBar().showMessage(
+                f"正在恢复子任务「{snap['name']}」…", 4000)
+            ok = self.runner.launch_independent(task_id)
+            if not ok:
+                # 并发闸满会置 waiting 排队；消息提示用户
+                cur = self.runner.get_task(task_id)
+                st_now = cur.get("status") if cur else None
+                if st_now == "waiting":
+                    self.statusBar().showMessage(
+                        f"子任务「{snap['name']}」并发已满，排队等待拉起。", 5000)
+                else:
+                    self.statusBar().showMessage(
+                        f"恢复子任务失败：{cur.get('error') if cur else '未知原因'}", 5000)
+            self._refresh()
+            return
+
+        # ---- adopted / legacy 任务：原 adopt 语义（纳管外部 GUI 进程）----
         # 定位会话目录（尽力而为）：有则 resume 续跑，无则让 v2 新建。
         log_dir = snap.get("log_dir")
         sdir: Path | None = None
         if log_dir:
             sdir = Path(log_dir)
-            if snap.get("managed_by") == "gui":
-                # gui 任务 log_dir 是日志根目录，state.json 在最新子会话里
-                latest = self.runner._latest_gui_session(sdir)
-                if latest is not None:
-                    sdir = latest
-            elif sdir.parent.name != "logs" and str(snap.get("task_id", "")).startswith("legacy-"):
+            if sdir.parent.name != "logs" and str(snap.get("task_id", "")).startswith("legacy-"):
                 # legacy adopted：log_dir 可能被历史版本污染成 runner_logs/<id> 空壳，
                 # 统一回退到 logs/<会话目录> 真实断点（task_id 前缀后即会话名）。
                 sess = str(snap["task_id"])[len("legacy-"):]
@@ -561,7 +584,7 @@ class ManagerWindow(QMainWindow):
                     sdir = real
         # 只校验「候选目录是否是 v2 可恢复会话」；不是也直接拉起（v2 自会处理）。
         if sdir is not None and not (sdir / "state.json").exists():
-            # 目录存在但无断点：gui 任务让 v2 新建；legacy 有真实断点则换它。
+            # 目录存在但无断点：legacy 有真实断点则换它。
             if snap.get("managed_by") == "adopted" and str(snap.get("task_id", "")).startswith("legacy-"):
                 sess = str(snap["task_id"])[len("legacy-"):]
                 real = Path(__file__).resolve().parent / "logs" / sess

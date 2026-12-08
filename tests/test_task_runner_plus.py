@@ -416,3 +416,57 @@ class AtomicWriteTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+    def test_adopt_running_idempotent_no_duplicate(self) -> None:
+        """v2.13.4：adopt_running 同一会话不重复创建 adopted 任务。"""
+        from task_runner import TaskSpec
+        sdir = Path(self.tmp) / "logs" / "sess-001"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "state.json").write_text(
+            json.dumps({"last_turn": 5, "stats": {}}), encoding="utf-8")
+        (sdir / "session.json").write_text(
+            json.dumps({"topic": "t", "mode": "brainstorm"}), encoding="utf-8")
+        # 第一次 adopt：创建 legacy 任务
+        d1 = self.runner.adopt_running("sess-001", pid=11111, log_dir=sdir)
+        self.assertEqual(d1["task_id"], "legacy-sess-001")
+        self.assertEqual(len([s for s in self.runner.snapshot()
+                              if s["task_id"] == "legacy-sess-001"]), 1)
+        # 第二次 adopt（同一会话新 pid）：不重复创建，仅更新 pid
+        d2 = self.runner.adopt_running("sess-001", pid=22222, log_dir=sdir)
+        tasks = [s for s in self.runner.snapshot()
+                 if s["task_id"] == "legacy-sess-001"]
+        self.assertEqual(len(tasks), 1, "不应产生第二个 legacy 任务")
+        self.assertEqual(tasks[0]["pid"], 22222)
+        self.assertEqual(tasks[0]["status"], "running")
+
+    def test_double_click_gui_task_uses_launch_independent(self) -> None:
+        """v2.13.4：launch_independent 对 gui 任务复用原 task_id 拉起（--resume）。
+        模拟 manager_gui 双击后的调用（fixture 无 GUI，只验证 task_runner 侧语义）。"""
+        from task_runner import TaskSpec
+        # 造一个 gui 任务，log_dir 下有可恢复会话
+        run_root = Path(self.tmp) / "runner_logs" / "task-9"
+        sess = run_root / "2026-12-08_00-00-00_000"
+        sess.mkdir(parents=True, exist_ok=True)
+        (sess / "state.json").write_text(
+            json.dumps({"last_turn": 3, "stats": {}}), encoding="utf-8")
+        spec = TaskSpec(task_id="task-9", name="开发系统", topic="开发系统",
+                        mode="devteam", managed_by="gui")
+        st = TaskState(spec=spec, status="registered", log_dir=run_root)
+        self.runner._states[spec.task_id] = st
+        # spawn 命令应含 --resume 指向最新会话
+        cmd = self.runner._spawn_command(st)
+        joined = " ".join(cmd)
+        self.assertIn("--resume", joined)
+        self.assertIn(str(sess), joined)
+        # 拉起成功后状态 running、task_id 不变（不产生 legacy- 副本）
+        with mock.patch.object(self.runner, "_spawn_process",
+                               return_value=(mock.MagicMock(pid=33333), None)):
+            ok = self.runner.launch_independent("task-9")
+        self.assertTrue(ok)
+        snap = self.runner.get_task("task-9")
+        self.assertEqual(snap["task_id"], "task-9")
+        self.assertEqual(snap["status"], "running")
+        self.assertEqual(snap["pid"], 33333)
+        self.assertNotIn("legacy-", snap["task_id"])
+        # 没有产生第二个任务
+        self.assertEqual(len(self.runner.snapshot()), 1)

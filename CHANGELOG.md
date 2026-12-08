@@ -6,6 +6,23 @@
 
 ---
 
+## v2.13.4（2026-12-08）— 修复双击子任务产生第二个子任务
+
+### 变更
+- **双击 gui 任务改为复用原任务拉起**：`_on_cell_double_clicked` 对
+  `managed_by=gui/runner/resumable` 的任务改走 `task_runner.launch_independent`，
+  以**原 task_id** 拉起 `--role game --resume` 续跑原会话——此前走
+  `_open_v2_gui` + `adopt_running` 会以 `legacy-<会话名>` 创建**新的 adopted 任务**，
+  导致管理器出现两个子任务、双击第一个却产生第二个子任务
+- **adopt_running 幂等化**：同一会话（`legacy-<会话名>`）已纳管时只更新 pid/
+  状态，不重复创建 adopted 任务（adopted/legacy 外部进程语义保留）
+- **现场收敛**：修复前「两个 game 进程 resume 同一会话」双写风险已消除——
+  单一任务单一进程写同一会话，断点不再被双写损坏
+- **测试**：新增 2 项（adopt_running 幂等不重复建任务 / gui 双击走
+  launch_independent 复用原 task_id）；全量 78/78 + 离屏 42/42
+
+---
+
 ## v2.13.3（2026-12-07）— 长期记忆系统修复（主题键/冲突闭环/摘要滚动/检查点）
 
 ### 变更

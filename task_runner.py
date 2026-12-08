@@ -672,6 +672,20 @@ class TaskRunner:
         task_id_key = task_id if (task_id.startswith("legacy-") or sdir is None) \
             else f"legacy-{sdir.name}"
         sess_label = sdir.name if sdir else "新会话"
+        # v2.13.4 幂等：同一会话已被纳管（legacy-<会话名> 已存在）时，
+        # 只更新 pid/状态，不重复创建第二个 adopted 任务，避免管理器列表
+        # 出现「两个子任务指向同一会话」的重复项。
+        with self._lock:
+            existing = self._states.get(task_id_key)
+            if existing is not None:
+                existing.pid = int(pid)
+                existing.status = "running"
+                existing.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self._save_tasks()
+                self._logger.info(
+                    "更新已纳管的 adopted 任务 %s（PID=%s）——不重复创建",
+                    task_id_key, pid)
+                return existing.public_dict()
         spec = TaskSpec(
             task_id=task_id_key,
             name=f"现有 v2 会话（GUI · {sess_label}）",
