@@ -306,6 +306,12 @@ class SessionConfig:
     #: dev-team 每轮验收门槛（F 判定通过后才能进入"下一迭代新需求"，
     #: 否则 E 继续修到通过；0 = 不设门槛，永续迭代新需求）。
     devteam_accept_interval: int = 3
+    #: devteam 代码落盘开关（v2.14.0）：把 E 输出的代码块解析写入
+    #: 会话目录 workspace/ 仓库并做本地 git 版本控制。
+    code_sink_enabled: bool = True
+    #: code_sink 自动提交开关（git add+commit，需本机 git 可用；
+    #: 关闭时仅落盘不做版本控制）。
+    code_sink_auto_commit: bool = True
 
     @property
     def is_devteam(self) -> bool:
@@ -338,6 +344,8 @@ class SessionConfig:
             "c_anchor_enabled": self.c_anchor_enabled,
             "requirements_spec": self.requirements_spec,
             "devteam_accept_interval": self.devteam_accept_interval,
+            "code_sink_enabled": self.code_sink_enabled,
+            "code_sink_auto_commit": self.code_sink_auto_commit,
         }
 
     @classmethod
@@ -382,6 +390,10 @@ class SessionConfig:
         cfg.requirements_spec = str(data.get("requirements_spec", "") or "")
         cfg.devteam_accept_interval = int(
             data.get("devteam_accept_interval", cfg.devteam_accept_interval)
+        )
+        cfg.code_sink_enabled = bool(data.get("code_sink_enabled", True))
+        cfg.code_sink_auto_commit = bool(
+            data.get("code_sink_auto_commit", True)
         )
         return cfg
 

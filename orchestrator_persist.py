@@ -127,6 +127,17 @@ class OrchestratorPersistMixin:
                 inst.session_dir = sdir
                 # 复用原 Journal（resume 模式：不覆盖 transcript，seq 续号）
                 inst.journal = _J(sdir, resolved, resume=True)
+                # v2.14.0：重建 code_sink 时复用原会话 workspace 仓库，
+                # 保证断点续跑后代码历史与 git 提交延续（不是另起空仓库）。
+                if inst.code_sink is not None:
+                    from code_sink import CodeSink
+
+                    inst.code_sink = CodeSink(
+                        sdir / "workspace",
+                        topic=resolved.topic,
+                        enabled=resolved.code_sink_enabled,
+                        auto_commit=resolved.code_sink_auto_commit,
+                    )
             except OSError:
                 # 目录不可写时回退到新会话目录（快照已无法续写）
                 pass

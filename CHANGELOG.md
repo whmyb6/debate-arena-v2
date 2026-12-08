@@ -6,6 +6,44 @@
 
 ---
 
+## v2.14.0（2026-12-08）— 开发模式代码落盘 + 本地版本控制
+
+### 变更
+- **新增 `code_sink.py` 代码落盘模块**：devteam 模式下解析 E（开发工程师）
+  输出中的 Markdown 代码块，按路径标注识别目标文件并**真实写入磁盘**——
+  验证：解析生产会话（20261207083756_01）E 输出，`app/agents/
+  root_cause_analyzer.py`、`app/memory/memory_store.py`、`app/orchestrator/
+  agentic_processor.py`、`data/labeled_tickets.json`、`scripts/*.py`、
+  `tests/*.py` 等核心文件全部正确落盘（此前仅以纯文本存在于 transcript）
+- **路径识别策略**（真实数据驱动，22315 个代码块分析）：
+  - `**修改**（\`app/tools/circuit_breaker.py\`）` → path_hint
+  - `#### config.py`（行首标题）→ title_hint
+  - `// file: src/util.ts`（首行注释）→ header_hint
+  - `### 配置模块` + python → 语言兜底 `配置模块.py`
+  - 正文碎片抑制：`_strong_enough_hint` 要求路径含目录/反引号/行首/动作词，
+    标题行强锚定行首——防 `aw.js`/`lidator.py` 式段落截断噪声（噪声率
+    实测 ≤3%，全部真实文件命中）
+- **路径安全**：穿越（`../`）/绝对路径（`/etc`）/Windows 盘符（`C:`）/
+  非法字符（`\0`/`:`）拒绝，`_safe_rel_path` + `resolve` 双保险；单文件
+  10MB、仓库总量 100MB、单轮 50 文件上限
+- **git 本地版本控制**：workspace/ 即 git 仓库，每轮自动
+  `git add -A && git commit`（提交信息含轮次与文件名）；缺 user.name/email
+  时局部配置（不改全局）；本机无 git 时降级为只落盘不提交
+- **orchestrator 接入**：`__init__` 在 devteam 模式建 CodeSink（会话目录
+  workspace/）；`_run_one_turn` B 回答后调 `_code_sink_after_b` 解析落盘 +
+  commit；journal 记录 `code_sink_files`/`code_sink_commit` 事件；GUI 状态栏
+  通报「代码落盘（第 N 轮）：文件清单」；落盘失败不阻断对弈
+- **断点恢复**：`resume_from_state` 重建 code_sink 时复用原会话 workspace
+  仓库，git 历史与已落盘文件延续（不另起空仓库）
+- **配置**：`SessionConfig` 新增 `code_sink_enabled`/`code_sink_auto_commit`
+  （默认开，仅 devteam 生效）；设置窗口新增「代码落盘」「git自动提交」开关；
+  旧 state.json 快照兼容补默认值
+- **测试**：新增 `tests/test_code_sink.py` 46 项（路径识别/落盘幂等/安全
+  防护/git 提交/序列化兼容/orchestrator 接入/恢复复用）；全量 pytest 86/86
+  + 离屏 42/42
+
+---
+
 ## v2.13.4（2026-12-08）— 修复双击子任务产生第二个子任务
 
 ### 变更

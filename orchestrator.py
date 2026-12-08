@@ -133,6 +133,20 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
                 "请检查磁盘空间与目录写权限后重试。"
             ) from exc
 
+        #: devteam 代码落盘+本地版本控制（v2.14.0）。仓库根 =
+        #: 会话目录/workspace。仅 devteam 模式启用，避免 debate/brainstorm
+        #: 把双方正文误当代码落盘。
+        self.code_sink = None
+        if config.mode is DebateMode.DEVTEAM and config.code_sink_enabled:
+            from code_sink import CodeSink
+
+            self.code_sink = CodeSink(
+                self.session_dir / "workspace",
+                topic=config.topic,
+                enabled=config.code_sink_enabled,
+                auto_commit=config.code_sink_auto_commit,
+            )
+
         self._state = RunState.IDLE
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -606,6 +620,10 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
                 "speaker": Speaker.B.value, "role": "answer",
                 "turn": turn_index, "text": a,
             })
+            # devteam 代码落盘（v2.14.0）：B=E 开发工程师，解析其回答中的
+            # 代码块写入会话目录 workspace/ 仓库并做本地 git 提交。落盘失败
+            # 不阻断对弈（仅留日志与事件）。
+            self._code_sink_after_b(a, turn_index)
 
         # ---- 收尾判定 ----
         ok = bool(turn.question) and bool(turn.answer)
@@ -1077,6 +1095,52 @@ class Orchestrator(OrchestratorPersistMixin, OrchestratorThreadsMixin):
             self.memory.record_argument(speaker.value, text[:200], turn_index)
         except Exception:
             pass
+
+    def _code_sink_after_b(self, b_text: str, turn_index: int) -> None:
+        """devteam 代码落盘：解析 B（E 开发工程师）回答中的代码块并提交。
+
+        - 仅 devteam 模式 + code_sink_enabled 时生效；
+        - 落盘/提交失败不阻断对弈（留日志与事件后继续）；
+        - 事件类型 code_sink_files / code_sink_dropped / code_sink_commit。
+        """
+        cs = self.code_sink
+        if cs is None or turn_index <= 0:
+            return
+        try:
+            files = cs.process_b_output(b_text, turn=turn_index)
+            if not files:
+                return
+            # 事件留痕：本次落盘文件清单（供界面展示/审计）
+            self.journal.log_event(
+                "code_sink_files",
+                turn=turn_index,
+                count=len(files),
+                written=sum(1 for f in files if f.written),
+                paths=",".join(f.rel_path for f in files[:20]),
+            )
+            self._emit("code_sink", {
+                "turn": turn_index,
+                "count": len(files),
+                "written": sum(1 for f in files if f.written),
+                "paths": [f.rel_path for f in files[:20]],
+            })
+            if cs.auto_commit:
+                committed = cs.commit(turn=turn_index, files=files)
+                if committed:
+                    self.journal.log_event(
+                        "code_sink_commit",
+                        turn=turn_index,
+                        files=",".join(f.rel_path for f in files[:20]),
+                    )
+                    self._emit("code_sink_commit", {
+                        "turn": turn_index,
+                        "count": len(files),
+                    })
+        except Exception:  # noqa: BLE001  落盘异常绝不阻断主流程
+            self.journal.log_event(
+                "code_sink_error", turn=turn_index,
+                error=getattr(self.code_sink, "_last_error", "") or "未知错误",
+            )
 
     def _keyword_drift_detected(self) -> bool:
         """v1 式关键词兜底（仅在 C 不可用时才真正有意义；C 启用时以 C 为准）。"""

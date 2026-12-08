@@ -569,6 +569,18 @@ class SettingsDialog(QDialog):
         sw.addStretch(1)
         gf.addRow("", sw)
 
+        # devteam 代码落盘（v2.14.0）：把 E 输出的代码块写入
+        # 会话目录 workspace/ 仓库并做本地 git 版本控制。
+        sw2 = QHBoxLayout()
+        self.chk_code_sink = QCheckBox("代码落盘")
+        self.chk_code_sink.setChecked(True)
+        self.chk_code_sink_commit = QCheckBox("git自动提交")
+        self.chk_code_sink_commit.setChecked(True)
+        sw2.addWidget(self.chk_code_sink)
+        sw2.addWidget(self.chk_code_sink_commit)
+        sw2.addStretch(1)
+        gf.addRow("", sw2)
+
         # 进阶字段（UI 展示但不可直接编辑，防误操作覆盖已调好的值）
         adv = QLabel(
             f"进阶：上下文预算 {cfg.context_budget_chars:,} 字符 · "
@@ -630,6 +642,8 @@ class SettingsDialog(QDialog):
         self.chk_memory.setChecked(cfg.memory_enabled)
         self.chk_c_anchor.setChecked(cfg.c_anchor_enabled)
         self.chk_raw.setChecked(cfg.log_raw_response)
+        self.chk_code_sink.setChecked(cfg.code_sink_enabled)
+        self.chk_code_sink_commit.setChecked(cfg.code_sink_auto_commit)
         self._on_mode_changed(self.mode_select.currentIndex())
 
     def collect_config(self) -> SessionConfig:
@@ -655,6 +669,8 @@ class SettingsDialog(QDialog):
         cfg.memory_enabled = self.chk_memory.isChecked()
         cfg.c_anchor_enabled = self.chk_c_anchor.isChecked()
         cfg.log_raw_response = self.chk_raw.isChecked()
+        cfg.code_sink_enabled = self.chk_code_sink.isChecked()
+        cfg.code_sink_auto_commit = self.chk_code_sink_commit.isChecked()
         return cfg
 
 
@@ -1625,6 +1641,23 @@ class MainWindow(QMainWindow):
             self._set_running_state(state)
         elif event_type == "stats":
             self._apply_stats(payload)
+        elif event_type == "code_sink":
+            # devteam 代码落盘事件：状态栏报落盘统计（不刷对话区）
+            written = payload.get("written", 0)
+            paths = payload.get("paths") or []
+            n = len(paths)
+            if n:
+                joined = ", ".join(paths[:3])
+                if n > 3:
+                    joined += f" 等 {n} 个文件"
+                self._append_system(
+                    f"💾 代码落盘（第{payload.get('turn', '?')}轮）："
+                    f"{joined}（{written} 个新增）"
+                )
+        elif event_type == "code_sink_commit":
+            self.status.showMessage(
+                f"已提交代码版本：第{payload.get('turn', '?')}轮 {payload.get('count', 0)} 个文件"
+            )
         elif event_type == "judge":
             # C 判定到达：流式文本落定为正式判定
             self._append_judge(payload)

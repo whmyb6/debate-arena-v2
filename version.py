@@ -162,7 +162,25 @@ APP_NAME = "大模型对话博弈系统 v2"
 #     不重复创建 adopted 任务（防历史版本双进程/双记录残留叠床架屋）；
 #   · 现场收敛：单一任务单一进程写同一会话，杜绝双写 events 损坏断点。
 #     测试 78/78 + 离屏 42/42  # 2026-12-08 bump
-VERSION = "2.13.4"
+# v2.14.0 开发模式代码落盘 + 本地版本控制（新功能，x+1）：
+#   · 新增 code_sink.py：解析 devteam 模式 E（开发工程师）输出中的代码块，
+#     按路径标注（**修改**（`app/x/y.py`）/ #### config.py / // file: 行首注释）
+#     写入会话目录 workspace/ 仓库；无定位的代码块丢弃，防正文碎片噪声；
+#   · 路径安全：穿越/绝对路径/盘符/非法字符拒绝（_safe_rel_path + resolve
+#     双保险），单文件 10MB / 总量 100MB / 单轮 50 文件上限；
+#   · git 本地版本控制：每轮自动 git add+commit（提交信息含轮次与文件名），
+#     缺失 git 时降级为只落盘不提交（journal 留痕不阻断对弈）；
+#   · orchestrator 接入：B 回答后 _code_sink_after_b 解析落盘 + commit，
+#     journal 记录 code_sink_files/code_sink_commit 事件，GUI 状态栏通报；
+#     断点恢复复用原会话 workspace 仓库（git 历史延续）；
+#   · SessionConfig 新增 code_sink_enabled / code_sink_auto_commit（GUI 设置
+#     窗口开关，默认开，仅 devteam 生效）；旧快照兼容补默认值；
+#   · 新增 tests/test_code_sink.py 46 项（路径识别/落盘幂等/安全/git/序列化/
+#     orchestrator 接入/恢复复用），真实生产数据验证：核心文件
+#     app/agents/root_cause_analyzer.py、app/memory/memory_store.py、
+#     data/labeled_tickets.json、tests/*.py 全部正确落盘 + git 17 条按轮提交。
+#     测试 86/86 + 离屏 42/42  # 2026-12-08 bump
+VERSION = "2.14.0"
 VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH = (int(p) for p in VERSION.split("."))
 
 # --------------------------------------------------------------------------
